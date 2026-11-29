@@ -2,12 +2,20 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>client</title>
+    <title>MeatGrinder</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+      canvas { display: block; }
+      #hud {
+        position: fixed; top: 12px; left: 12px; color: #fff;
+        font: 14px monospace; text-shadow: 0 0 4px #000;
+      }
+      #hud a { color: #9cf; }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="hud">WASD drive · mouse aims the turret · <a href="/paint.html">Paint shop</a></div>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

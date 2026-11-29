@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MeatGrinder Paint Shop</title>
+    <style>
+      html, body { margin: 0; height: 100%; font: 14px system-ui, sans-serif; background: #111; color: #eee; }
+      body { display: flex; }
+      #side { width: 240px; padding: 14px; background: #1c2230; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+      #view { flex: 1; position: relative; }
+      #view canvas { display: block; }
+      label { display: flex; flex-direction: column; gap: 4px; }
+      select, button, input[type="number"] { padding: 6px; background: #2a3248; color: #eee; border: 1px solid #3a4562; border-radius: 6px; }
+      button { cursor: pointer; }
+      button.active { background: #6c8cff; color: #000; }
+      .row { display: flex; gap: 6px; }
+      .row > * { flex: 1; }
+      #palette { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+      #palette button { height: 30px; padding: 0; border: 2px solid #000; }
+      input[type="color"] { width: 100%; height: 32px; padding: 0; border: none; background: none; }
+      #status { color: #8fd694; min-height: 1.2em; }
+      a { color: #9cf; }
+      small { color: #8892b0; }
+    </style>
+  </head>
+  <body>
+    <div id="side">
+      <h3 style="margin:0">Paint Shop</h3>
+      <a href="/">← Back to game</a>
+
+      <label>Tank slot
+        <select id="slot">
+          <option value="tiger-p1">Tiger (Player 1)</option>
+          <option value="tiger-p2">Tiger (Player 2)</option>
+        </select>
+      </label>
+
+      <label>Part (for fill / import / export)
+        <select id="part">
+          <option value="hull">Hull</option>
+          <option value="turret">Turret</option>
+        </select>
+      </label>
+
+      <div class="row">
+        <button id="tool-brush" class="active">Brush</button>
+        <button id="tool-spray">Spray</button>
+      </div>
+
+      <label>Brush size <input id="size" type="number" min="1" max="40" value="4" /></label>
+
+      <label>Colour <input id="color" type="color" value="#e9eef1" /></label>
+      <div id="palette"></div>
+
+      <button id="fill">Fill selected part</button>
+      <div class="row">
+        <button id="export">Export PNG</button>
+        <button id="import">Import PNG</button>
+      </div>
+      <input id="file" type="file" accept="image/png" hidden />
+
+      <div id="status"></div>
+      <small>Left-drag: paint · Right-drag: rotate · Wheel: zoom. Strokes save automatically.</small>
+    </div>
+    <div id="view"></div>
+    <script type="module" src="/src/paint/paint.js"></script>
+  </body>
+</html>
