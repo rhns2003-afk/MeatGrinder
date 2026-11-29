@@ -5,8 +5,9 @@ import { SmokeSystem } from "./shared/smoke.js";
 import { initModel } from "./shared/modelData.js";
 
 // ---------- Low-res rendering ----------
-const LOW_H = 180;     // internal render height in pixels
-const VIEW_SIZE = 30;  // how many world units tall the screen shows
+const LOW_H = 270;     // internal render height in pixels
+const TEXEL = 30 / LOW_H;   // world units per internal pixel (never changes)
+let W = 320, H = LOW_H;     // current internal size, set in resize()
 
 const renderer = new THREE.WebGLRenderer({ antialias: false });
 renderer.setPixelRatio(1);
@@ -19,12 +20,11 @@ const target = new THREE.WebGLRenderTarget(320, LOW_H, {
 
 const screenScene = new THREE.Scene();
 const screenCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-screenScene.add(
-  new THREE.Mesh(
-    new THREE.PlaneGeometry(2, 2),
-    new THREE.MeshBasicMaterial({ map: target.texture })
-  )
+const quad = new THREE.Mesh(
+  new THREE.PlaneGeometry(2, 2),
+  new THREE.MeshBasicMaterial({ map: target.texture })
 );
+screenScene.add(quad);
 
 // ---------- World ----------
 const scene = new THREE.Scene();
@@ -56,15 +56,24 @@ const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
 const CAM_OFFSET = new THREE.Vector3(25, 25, 25); // (1,1,1) direction = classic isometric
 
 function resize() {
-  const w = window.innerWidth;
-  const h = window.innerHeight;
-  const aspect = w / h;
-  renderer.setSize(w, h);
-  target.setSize(Math.round(LOW_H * aspect), LOW_H);
-  camera.left = (-VIEW_SIZE / 2) * aspect;
-  camera.right = (VIEW_SIZE / 2) * aspect;
-  camera.top = VIEW_SIZE / 2;
-  camera.bottom = -VIEW_SIZE / 2;
+  const scale = Math.max(1, Math.round(window.innerHeight / LOW_H)); // whole number only
+  W = Math.ceil(window.innerWidth / scale);
+  H = Math.ceil(window.innerHeight / scale);
+
+  renderer.setSize(W * scale, H * scale, false);
+  renderer.domElement.style.width = W * scale + "px";
+  renderer.domElement.style.height = H * scale + "px";
+
+  // Render 1 extra pixel on every side so the sub-pixel shift never shows an edge
+  target.setSize(W + 2, H + 2);
+  quad.scale.set((W + 2) / W, (H + 2) / H, 1);
+
+  const hw = ((W + 2) * TEXEL) / 2;
+  const hh = ((H + 2) * TEXEL) / 2;
+  camera.left = -hw;
+  camera.right = hw;
+  camera.top = hh;
+  camera.bottom = -hh;
   camera.updateProjectionMatrix();
 }
 window.addEventListener("resize", resize);
@@ -122,6 +131,9 @@ async function main() {
 
   const emitTimers = new Array(16).fill(0); // one per exhaust
   const tip = new THREE.Vector3();
+  const camRight = new THREE.Vector3();
+  const camUp = new THREE.Vector3();
+  const camFwd = new THREE.Vector3();
   const clock = new THREE.Clock();
 
   function frame() {
@@ -189,10 +201,21 @@ async function main() {
     engineLabel.textContent =
       "ENGINE: " + (!engineOn ? "OFF" : startTimer > 0 ? "STARTING" : "ON");
 
-    // Camera follows the tank
+    // Camera follows the tank, snapped to the pixel grid
     const p = tank.root.position;
     camera.position.set(p.x + CAM_OFFSET.x, CAM_OFFSET.y, p.z + CAM_OFFSET.z);
     camera.lookAt(p.x, 0, p.z);
+    camera.updateMatrixWorld();
+    camera.matrixWorld.extractBasis(camRight, camUp, camFwd);
+
+    const cx = camera.position.dot(camRight);
+    const cy = camera.position.dot(camUp);
+    const sx = Math.round(cx / TEXEL) * TEXEL;
+    const sy = Math.round(cy / TEXEL) * TEXEL;
+    camera.position.addScaledVector(camRight, sx - cx).addScaledVector(camUp, sy - cy);
+
+    // Put the leftover fraction back as a tiny shift of the whole image
+    quad.position.set((((sx - cx) / TEXEL) * 2) / W, (((sy - cy) / TEXEL) * 2) / H, 0);
 
     // Render the scene small, then show it big
     renderer.setRenderTarget(target);
@@ -204,7 +227,5 @@ async function main() {
   }
   frame();
 }
-
-main();
 
 main();
