@@ -7,6 +7,9 @@ export const SKIN_H = 256;
 
 const rad = THREE.MathUtils.degToRad;
 
+// A dark bar across each wheel so you can see it spin
+const SPOKE_GEO = new THREE.BoxGeometry(0.18, 0.92, 1.2);
+
 function makeTexture(canvas) {
   const t = new THREE.CanvasTexture(canvas);
   t.magFilter = THREE.NearestFilter;
@@ -181,6 +184,10 @@ export function buildTiger(skins, model = loadModel()) {
           anchor.position.set(0, 0, -0.6);
           mesh.add(anchor);
           exhausts.push(anchor);
+        }
+        if (part.tag === "wheel") {
+          // child of the wheel, so it spins with it (sized in the wheel's unit space)
+          mesh.add(new THREE.Mesh(SPOKE_GEO, new THREE.MeshLambertMaterial({ color: 0x1b1d20 })));
         }
         if (part.tag) (tagged[part.tag] ??= []).push(mesh);
         parent.add(mesh);

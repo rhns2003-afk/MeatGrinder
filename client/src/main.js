@@ -98,6 +98,9 @@ const MAX_SPEED = 6;     // units per second
 const ACCEL = 8;
 const HULL_TURN = 1.2;   // radians per second
 const TURRET_TURN = 0.9; // slow on purpose: a Tiger turret is heavy
+const TRACK_GAUGE = 1.55;  // distance from the tank's centre to each track (metres)
+const WHEEL_RADIUS = 0.4;
+const TRACK_SCROLL = 1;    // 0 turns off the track texture scrolling, 0.5 halves it
 
 function angleDiff(from, to) {
   let d = (to - from) % (Math.PI * 2);
@@ -111,6 +114,10 @@ async function main() {
   const skins = await loadSkins("tiger-p1");
   const tank = buildTiger(skins);
   scene.add(tank.root);
+  // Which side each animated part is on (left = +X)
+  const sideOf = (m) => (m.position.x >= 0 ? 1 : -1);
+  const tracks = (tank.tagged.track ?? []).map((m) => ({ mesh: m, side: sideOf(m) }));
+  const wheels = (tank.tagged.wheel ?? []).map((m) => ({ mesh: m, side: sideOf(m) }));
 
   const smoke = new SmokeSystem(scene, 160);
   const engineLabel = document.getElementById("engine");
@@ -153,7 +160,19 @@ async function main() {
     tank.root.position.x += Math.sin(heading) * speed * dt;
     tank.root.position.z += Math.cos(heading) * speed * dt;
     tank.root.rotation.y = heading;
+    // Each track moves at its own speed: steering slows one side and speeds up the other
+    const omega = steer * HULL_TURN;
+    const sideSpeed = (side) => speed - side * omega * TRACK_GAUGE;
 
+    for (const t of tracks) {
+      const tex = t.mesh.material.map;
+      const link = t.mesh.scale.z / tex.repeat.x; // length of one link in metres
+      const next = tex.offset.x - (sideSpeed(t.side) * TRACK_SCROLL * dt) / link;
+      tex.offset.x = ((next % 1) + 1) % 1; // keep the number small
+    }
+    for (const w of wheels) {
+      w.mesh.rotateZ((w.side * sideSpeed(w.side) * dt) / WHEEL_RADIUS);
+    }
     // Turret follows the mouse (hand-cranked and slow when the engine is off)
     raycaster.setFromCamera(mouse, camera);
     if (raycaster.ray.intersectPlane(groundPlane, aimPoint)) {
