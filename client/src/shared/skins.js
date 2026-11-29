@@ -1,6 +1,6 @@
 import { SKIN_W, SKIN_H } from "./tankModel.js";
 
-export const PARTS = ["hull", "turret"];
+export const PARTS = ["hull", "turret", "engine"];
 export const BASE_COLOR = "#e9eef1"; // winter white
 
 const key = (slot, part) => `meatgrinder:skin:${slot}:${part}`;

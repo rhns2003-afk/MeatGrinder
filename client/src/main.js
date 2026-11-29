@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { buildTiger } from "./shared/tankModel.js";
 import { loadSkins } from "./shared/skins.js";
+import { SmokeSystem } from "./shared/smoke.js";
 
 // ---------- Low-res rendering ----------
 const LOW_H = 180;     // internal render height in pixels
@@ -100,18 +101,38 @@ async function main() {
   const tank = buildTiger(skins);
   scene.add(tank.root);
 
+  const smoke = new SmokeSystem(scene, 160);
+  const engineLabel = document.getElementById("engine");
+
   let heading = 0;
   let speed = 0;
+
+  // Engine state
+  let engineOn = true;
+  let startTimer = 0; // seconds left while the engine is starting
+  const STARTUP_TIME = 1.2;
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code !== "KeyI" || e.repeat) return;
+    engineOn = !engineOn;
+    startTimer = engineOn ? STARTUP_TIME : 0;
+  });
+
+  const emitTimers = [0, 0]; // one per exhaust
+  const tip = new THREE.Vector3();
   const clock = new THREE.Clock();
 
   function frame() {
     const dt = Math.min(clock.getDelta(), 0.05);
 
-    // Drive
-    const throttle = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
-    const steer = (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0);
+    if (engineOn && startTimer > 0) startTimer = Math.max(0, startTimer - dt);
+    const running = engineOn && startTimer === 0;
+
+    // Drive (only while the engine is running)
+    const throttle = running ? (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0) : 0;
+    const steer = running ? (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0) : 0;
     const targetSpeed = throttle * MAX_SPEED;
-    const maxChange = ACCEL * dt;
+    const maxChange = (running ? ACCEL : ACCEL * 0.6) * dt; // coasts down when the engine is off
     speed += THREE.MathUtils.clamp(targetSpeed - speed, -maxChange, maxChange);
     heading += steer * HULL_TURN * dt;
 
@@ -119,7 +140,7 @@ async function main() {
     tank.root.position.z += Math.cos(heading) * speed * dt;
     tank.root.rotation.y = heading;
 
-    // Turret follows the mouse, with a limited turn rate
+    // Turret follows the mouse (hand-cranked and slow when the engine is off)
     raycaster.setFromCamera(mouse, camera);
     if (raycaster.ray.intersectPlane(groundPlane, aimPoint)) {
       const wanted = Math.atan2(
@@ -127,9 +148,44 @@ async function main() {
         aimPoint.z - tank.root.position.z
       );
       const diff = angleDiff(heading + tank.turret.rotation.y, wanted);
-      const step = TURRET_TURN * dt;
+      const step = TURRET_TURN * (running ? 1 : 0.35) * dt;
       tank.turret.rotation.y += THREE.MathUtils.clamp(diff, -step, step);
     }
+
+    // ---------- Exhaust smoke ----------
+    tank.root.updateMatrixWorld(true); // so exhaust positions are current
+    const load = running
+      ? THREE.MathUtils.clamp(Math.abs(speed) / MAX_SPEED + Math.abs(steer) * 0.3, 0, 1)
+      : 0;
+
+    let rate = 0; // puffs per second, per exhaust
+    if (startTimer > 0) rate = 30; // startup burst
+    else if (running) rate = 3 + 14 * load; // idle is thin, driving is thick
+    const heavy = startTimer > 0 ? 1 : load; // 0 = idle smoke, 1 = hard working
+
+    tank.exhausts.forEach((exhaust, i) => {
+      emitTimers[i] += rate * dt;
+      while (emitTimers[i] >= 1) {
+        emitTimers[i] -= 1;
+        exhaust.getWorldPosition(tip);
+        smoke.emit(tip, {
+          vel: new THREE.Vector3(
+            -Math.sin(heading) * 0.8 + (Math.random() - 0.5) * 0.4,
+            0.9 + heavy * 0.6 + Math.random() * 0.3,
+            -Math.cos(heading) * 0.8 + (Math.random() - 0.5) * 0.4
+          ),
+          size0: 0.12 + 0.1 * heavy,
+          size1: 0.5 + 0.6 * heavy,
+          life: 1.2 + 0.8 * heavy,
+          alpha: 0.25 + 0.35 * heavy,
+          shade: 0.75 - 0.55 * heavy, // light grey at idle, dark when working
+        });
+      }
+    });
+    smoke.update(dt);
+
+    engineLabel.textContent =
+      "ENGINE: " + (!engineOn ? "OFF" : startTimer > 0 ? "STARTING" : "ON");
 
     // Camera follows the tank
     const p = tank.root.position;
@@ -146,5 +202,7 @@ async function main() {
   }
   frame();
 }
+
+main();
 
 main();
