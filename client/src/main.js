@@ -3,6 +3,7 @@ import { buildTiger } from "./shared/tankModel.js";
 import { loadSkins } from "./shared/skins.js";
 import { SmokeSystem } from "./shared/smoke.js";
 import { initModel } from "./shared/modelData.js";
+import { loadMission, buildWorld, collide, tileAt } from "./game/mission.js";
 
 // ---------- Low-res rendering ----------
 const LOW_H = 270;     // internal render height in pixels
@@ -92,22 +93,6 @@ const sun = new THREE.DirectionalLight(0xfff0dd, 2.0);
 sun.position.set(-10, 20, 5);
 scene.add(sun);
 
-const groundGeo = new THREE.PlaneGeometry(400, 400);
-groundGeo.rotateX(-Math.PI / 2);
-scene.add(new THREE.Mesh(groundGeo, new THREE.MeshLambertMaterial({ color: 0xd5dde6 })));
-
-// Scattered pine trees so you can see yourself moving
-const treeGeo = new THREE.ConeGeometry(1.2, 4, 5);
-const treeMat = new THREE.MeshLambertMaterial({ color: 0x2f4a3a });
-for (let i = 0; i < 80; i++) {
-  const tree = new THREE.Mesh(treeGeo, treeMat);
-  const x = (Math.random() - 0.5) * 120;
-  const z = (Math.random() - 0.5) * 120;
-  if (Math.hypot(x, z) < 8) continue; // keep the start area clear
-  tree.position.set(x, 2, z);
-  scene.add(tree);
-}
-
 // ---------- Isometric camera ----------
 const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
 const CAM_OFFSET = new THREE.Vector3(25, 25, 25); // (1,1,1) direction = classic isometric
@@ -170,9 +155,13 @@ function angleDiff(from, to) {
 
 async function main() {
   await initModel();
+  const mission = await loadMission("/missions/mission1.json");
+  scene.add(buildWorld(mission));
   const skins = await loadSkins("tiger-p1");
   const tank = buildTiger(skins);
   scene.add(tank.root);
+  const spawn = mission.playerSpawns[0];
+  tank.root.position.set(spawn.x, 0, spawn.z);
   // Which side each animated part is on (left = +X)
   const sideOf = (m) => (m.position.x >= 0 ? 1 : -1);
   const tracks = (tank.tagged.track ?? []).map((m) => ({ mesh: m, side: sideOf(m) }));
@@ -181,7 +170,7 @@ async function main() {
   const smoke = new SmokeSystem(scene, 160);
   const engineLabel = document.getElementById("engine");
 
-  let heading = 0;
+  let heading = spawn.heading ?? 0;
   let speed = 0;
 
   // Engine state
@@ -214,13 +203,16 @@ async function main() {
     // Drive (only while the engine is running)
     const throttle = running ? (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0) : 0;
     const steer = running ? (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0) : 0;
-    const targetSpeed = throttle * MAX_SPEED;
+    const terrain = 1; // YOUR TURN: the speed multiplier of the tile under the tank
+    const targetSpeed = throttle * MAX_SPEED * terrain;
     const maxChange = (running ? ACCEL : ACCEL * 0.6) * dt; // coasts down when the engine is off
     speed += THREE.MathUtils.clamp(targetSpeed - speed, -maxChange, maxChange);
     heading += steer * HULL_TURN * dt;
 
     tank.root.position.x += Math.sin(heading) * speed * dt;
     tank.root.position.z += Math.cos(heading) * speed * dt;
+    // Push the tank out of walls, trees, houses and water
+    if (collide(mission, tank.root.position, heading)) speed *= Math.max(0, 1 - 6 * dt);
     tank.root.rotation.y = heading;
     // Each track moves at its own speed: steering slows one side and speeds up the other
     const omega = steer * HULL_TURN;
