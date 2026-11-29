@@ -3,7 +3,7 @@ import { defineConfig } from "vite";
 export default defineConfig({
   build: {
     rollupOptions: {
-      input: { main: "index.html", paint: "paint.html" },
+      input: { main: "index.html", paint: "paint.html", modeler: "modeler.html" },
     },
   },
 });

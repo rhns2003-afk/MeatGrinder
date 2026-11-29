@@ -1,8 +1,11 @@
 import * as THREE from "three";
 import { atlasBoxGeometry } from "./atlasBox.js";
+import { loadModel } from "./modelData.js";
 
 export const SKIN_W = 384;
 export const SKIN_H = 256;
+
+const rad = THREE.MathUtils.degToRad;
 
 function makeTexture(canvas) {
   const t = new THREE.CanvasTexture(canvas);
@@ -12,138 +15,197 @@ function makeTexture(canvas) {
   return t;
 }
 
-// Tank faces +z. Left side is +x. 1 unit = 1 metre.
-export function buildTiger(skins) {
+// ---------- Track texture: 8x8 pixels = one link ----------
+let trackBase = null;
+function trackTexture() {
+  if (!trackBase) {
+    const c = document.createElement("canvas");
+    c.width = 8;
+    c.height = 8;
+    const g = c.getContext("2d");
+    g.fillStyle = "#3a3f45"; g.fillRect(0, 0, 8, 8);   // link body
+    g.fillStyle = "#17191c"; g.fillRect(0, 0, 1, 8);   // gap between links
+    g.fillStyle = "#2a2e33"; g.fillRect(1, 0, 1, 8);   // shadow beside the gap
+    g.fillStyle = "#59606a"; g.fillRect(3, 2, 3, 4);   // pin / guide horn
+    trackBase = makeTexture(c);
+    trackBase.wrapS = trackBase.wrapT = THREE.RepeatWrapping;
+  }
+  return trackBase;
+}
+
+// ---------- Unit shapes. Scale on the mesh makes them any size. ----------
+const cache = new Map();
+const cached = (key, make) => {
+  if (!cache.has(key)) cache.set(key, make());
+  return cache.get(key);
+};
+
+// Extruded shapes have no useful UVs, so project them flat from the front
+function planarUV(g) {
+  g.computeBoundingBox();
+  const { min, max } = g.boundingBox;
+  const w = max.x - min.x || 1;
+  const h = max.y - min.y || 1;
+  const p = g.attributes.position;
+  const uv = g.attributes.uv;
+  for (let i = 0; i < p.count; i++) uv.setXY(i, (p.getX(i) - min.x) / w, (p.getY(i) - min.y) / h);
+  return g;
+}
+
+// Profile drawn in the XY plane, extruded 1 unit along Z, centred on the origin
+function extruded(shape, seg, dx = 0, dy = 0) {
+  const g = new THREE.ExtrudeGeometry(shape, { depth: 1, bevelEnabled: false, curveSegments: seg, steps: 1 });
+  g.translate(dx, dy, -0.5);
+  return planarUV(g);
+}
+
+// For track boxes: every face gets "u" running along the track, so links line up on top too
+function trackBox() {
+  const g = new THREE.BoxGeometry(1, 1, 1);
+  const p = g.attributes.position;
+  const n = g.attributes.normal;
+  const uv = g.attributes.uv;
+  for (let i = 0; i < p.count; i++) {
+    if (Math.abs(n.getX(i)) > 0.5) uv.setXY(i, p.getZ(i) + 0.5, p.getY(i) + 0.5);
+    else if (Math.abs(n.getY(i)) > 0.5) uv.setXY(i, p.getZ(i) + 0.5, p.getX(i) + 0.5);
+    else uv.setXY(i, p.getX(i) + 0.5, p.getY(i) + 0.5);
+  }
+  return g;
+}
+
+function geometryFor(part, skins) {
+  const seg = part.seg;
+  switch (part.shape) {
+    case "cylinder":
+      return cached(`cyl|${seg}`, () => new THREE.CylinderGeometry(0.5, 0.5, 1, seg).rotateX(Math.PI / 2));
+    case "tube":
+      return cached(`tube|${seg}|${part.hole}`, () => {
+        const s = new THREE.Shape();
+        s.absarc(0, 0, 0.5, 0, Math.PI * 2, false);
+        const h = new THREE.Path();
+        h.absarc(0, 0, 0.5 * part.hole, 0, Math.PI * 2, true);
+        s.holes.push(h);
+        return extruded(s, seg);
+      });
+    case "semicircle":
+      return cached(`semi|${seg}`, () => {
+        const s = new THREE.Shape();
+        s.moveTo(0.5, 0);
+        s.absarc(0, 0, 0.5, 0, Math.PI, false);
+        s.closePath();
+        return extruded(s, seg, 0, -0.25);
+      });
+    case "quarter":
+      return cached(`quarter|${seg}`, () => {
+        const s = new THREE.Shape();
+        s.moveTo(0, 0);
+        s.lineTo(1, 0);
+        s.absarc(0, 0, 1, 0, Math.PI / 2, false);
+        s.closePath();
+        return extruded(s, seg, -0.5, -0.5);
+      });
+    case "wedge":
+      return cached("wedge", () => {
+        const s = new THREE.Shape();
+        s.moveTo(-0.5, -0.5);
+        s.lineTo(0.5, -0.5);
+        s.lineTo(-0.5, 0.5);
+        s.closePath();
+        return extruded(s, 1);
+      });
+    default: {
+      const kind = skins[part.skin] ? "atlas" : part.skin === "tracks" ? "track" : "plain";
+      return cached(`box|${kind}`, () =>
+        kind === "atlas" ? atlasBoxGeometry(1, 1, 1) : kind === "track" ? trackBox() : new THREE.BoxGeometry(1, 1, 1)
+      );
+    }
+  }
+}
+
+// ---------- Build a tank from a model ----------
+export function buildTiger(skins, model = loadModel()) {
   const root = new THREE.Group();
   const textures = {};
-  const meshes = []; // paintable meshes
+  const disposables = [];
+  const allMeshes = [];
+  const meshes = []; // meshes that use a paintable skin
+  const exhausts = [];
+  const tagged = {};
+  const partMeshes = {};
+  const trackTextures = [];
 
-  const dark = new THREE.MeshLambertMaterial({ color: 0x2b2f33 });
-  const steel = new THREE.MeshLambertMaterial({ color: 0x3d4247 });
+  for (const name of Object.keys(skins)) textures[name] = makeTexture(skins[name]);
 
-  // A box with its own paintable skin
-  const skinned = (part, w, h, d, parent, x, y, z) => {
-    textures[part] = makeTexture(skins[part]);
-    const m = new THREE.Mesh(
-      atlasBoxGeometry(w, h, d),
-      new THREE.MeshLambertMaterial({ map: textures[part] })
-    );
-    m.position.set(x, y, z);
-    m.userData.part = part;
-    parent.add(m);
-    meshes.push(m);
-    return m;
-  };
-
-  // A plain, unpainted box
-  const box = (mat, w, h, d, parent, x, y, z) => {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-    m.position.set(x, y, z);
-    parent.add(m);
-    return m;
-  };
-
-  // ---------- Hull ----------
-  skinned("hull", 2.8, 0.9, 3.8, root, 0, 1.1, 0);
-
-  // Longer engine deck at the rear
-  skinned("engine", 2.6, 0.7, 1.5, root, 0, 1.15, -2.55);
-  box(dark, 1.6, 0.04, 0.9, root, 0, 1.52, -2.55); // engine grille
-
-  // Driver and radio operator hatches
-  box(steel, 0.5, 0.07, 0.45, root, 0.7, 1.585, 1.5);
-  box(steel, 0.5, 0.07, 0.45, root, -0.7, 1.585, 1.5);
-
-  // ---------- Tracks (separate so they can break independently later) ----------
-  for (const side of [1, -1]) {
-    const track = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.8, 5.6), dark);
-    track.position.set(side * 1.55, 0.4, -0.6);
-    track.name = side > 0 ? "trackLeft" : "trackRight";
-    root.add(track);
-  }
-
-  // ---------- Exhausts ----------
-  const exhausts = []; // anchor points where smoke spawns
-  for (const side of [1, -1]) {
-    const pipeGeo = new THREE.CylinderGeometry(0.1, 0.12, 0.5, 8);
-    pipeGeo.rotateX(Math.PI / 2);
-    const pipe = new THREE.Mesh(pipeGeo, dark);
-    pipe.position.set(side * 0.9, 1.0, -3.5);
-    pipe.name = side > 0 ? "exhaustLeft" : "exhaustRight";
-    root.add(pipe);
-
-    const anchor = new THREE.Object3D();
-    anchor.position.set(side * 0.9, 1.0, -3.8);
-    root.add(anchor);
-    exhausts.push(anchor);
-  }
-
-  // ---------- Turret ----------
   const turret = new THREE.Group();
   turret.position.y = 1.55;
   root.add(turret);
+  const gun = new THREE.Group(); // pivot for the gun (elevation comes later)
+  gun.position.y = 0.5;
+  turret.add(gun);
+  const parents = { hull: root, turret, gun };
 
-  skinned("turret", 2.0, 0.9, 2.2, turret, 0, 0.45, -0.1); // top is at y = 0.9
-
-  // Commander cupola (left, rear) with a hinged lid
-  const cupola = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.34, 0.25, 8), steel);
-  cupola.position.set(0.55, 1.025, -0.55);
-  turret.add(cupola);
-
-  const commanderHatch = new THREE.Group(); // pivot at the rear edge
-  commanderHatch.position.set(0.55, 1.15, -0.85);
-  const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.05, 8), dark);
-  lid.position.z = 0.3;
-  commanderHatch.add(lid);
-  turret.add(commanderHatch);
-
-  // Loader hatch (right, rear), hinged at the back
-  const loaderHatch = new THREE.Group();
-  loaderHatch.position.set(-0.5, 0.93, -0.6);
-  box(steel, 0.65, 0.06, 0.6, loaderHatch, 0, 0, 0.3);
-  turret.add(loaderHatch);
-
-  // Smoke / anti-infantry launchers: 3 tubes per side
-  const launchers = [];
-  for (const side of [1, -1]) {
-    const group = new THREE.Group();
-    group.position.set(side * 1.04, 0.6, 0.35);
-    group.name = side > 0 ? "launcherLeft" : "launcherRight";
-    box(dark, 0.08, 0.3, 0.7, group, 0, 0, 0); // mounting plate
-    for (let i = -1; i <= 1; i++) {
-      const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.32, 6), steel);
-      tube.position.set(side * 0.12, 0.12, i * 0.2);
-      tube.rotation.z = -side * 0.7; // tilt outward
-      group.add(tube);
+  function materialFor(part) {
+    if (skins[part.skin]) return new THREE.MeshLambertMaterial({ map: textures[part.skin] });
+    if (part.skin === "tracks") {
+      const t = trackTexture().clone();
+      t.repeat.set(Math.max(1, part.scale[2] / 0.3), 1); // one link every 0.3 m
+      t.needsUpdate = true;
+      disposables.push(t);
+      trackTextures.push(t);
+      return new THREE.MeshLambertMaterial({ map: t });
     }
-    turret.add(group);
-    launchers.push(group);
+    return new THREE.MeshLambertMaterial({ color: part.color });
   }
 
-  // ---------- Gun ----------
-  const barrelGeo = new THREE.CylinderGeometry(0.09, 0.09, 3.6, 8);
-  barrelGeo.rotateX(Math.PI / 2); // cylinder axis y -> z
-  const barrel = new THREE.Mesh(barrelGeo, dark);
-  barrel.position.set(0, 0.5, 2.9); // tip at z = 4.7
-  barrel.name = "gun";
-  turret.add(barrel);
-
-  // Muzzle brake
-  const brake = new THREE.Group();
-  brake.position.set(0, 0.5, 4.65);
-  brake.name = "muzzleBrake";
-  box(dark, 0.26, 0.26, 0.5, brake, 0, 0, 0);
-  box(dark, 0.4, 0.4, 0.06, brake, 0, 0, -0.12);
-  box(dark, 0.4, 0.4, 0.06, brake, 0, 0, 0.12);
-  turret.add(brake);
+  for (const part of model.parts) {
+    const parent = parents[part.parent] ?? root;
+    const list = (partMeshes[part.id] = []);
+    for (const side of part.mirror ? [1, -1] : [1]) {
+      for (let k = 0; k < part.count; k++) {
+        const mesh = new THREE.Mesh(geometryFor(part, skins), materialFor(part));
+        mesh.rotation.order = "ZYX"; // X is applied first, like Blender's XYZ
+        mesh.position.set(
+          (part.pos[0] + part.step[0] * k) * side,
+          part.pos[1] + part.step[1] * k,
+          part.pos[2] + part.step[2] * k
+        );
+        mesh.rotation.set(rad(part.rot[0]), rad(part.rot[1]) * side, rad(part.rot[2]) * side);
+        mesh.scale.set(part.scale[0] * side, part.scale[1], part.scale[2]); // negative X scale = true mirror
+        mesh.userData.partId = part.id;
+        if (skins[part.skin]) {
+          mesh.userData.part = part.skin; // the paint shop reads this
+          meshes.push(mesh);
+        }
+        if (part.tag === "exhaust") {
+          const anchor = new THREE.Object3D(); // smoke spawns at the -Z end
+          anchor.position.set(0, 0, -0.6);
+          mesh.add(anchor);
+          exhausts.push(anchor);
+        }
+        if (part.tag) (tagged[part.tag] ??= []).push(mesh);
+        parent.add(mesh);
+        list.push(mesh);
+        allMeshes.push(mesh);
+      }
+    }
+  }
 
   return {
     root,
     turret,
+    gun,
     textures,
     meshes,
+    allMeshes,
     exhausts,
-    launchers,
-    hatches: { commander: commanderHatch, loader: loaderHatch },
+    tagged,
+    partMeshes,
+    trackTextures,
+    launchers: tagged.launcher ?? [],
+    dispose() {
+      root.traverse((o) => o.material?.dispose());
+      disposables.forEach((t) => t.dispose());
+      Object.values(textures).forEach((t) => t.dispose());
+    },
   };
 }

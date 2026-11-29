@@ -118,7 +118,7 @@ async function main() {
     startTimer = engineOn ? STARTUP_TIME : 0;
   });
 
-  const emitTimers = [0, 0]; // one per exhaust
+  const emitTimers = new Array(16).fill(0); // one per exhaust
   const tip = new THREE.Vector3();
   const clock = new THREE.Clock();
 

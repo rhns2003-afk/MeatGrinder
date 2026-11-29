@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MeatGrinder Model Editor</title>
+    <style>
+      html, body { margin: 0; height: 100%; font: 13px system-ui, sans-serif; background: #111; color: #eee; }
+      body { display: flex; }
+      #left, #props { width: 270px; padding: 12px; background: #1c2230; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; box-sizing: border-box; }
+      #props { width: 300px; }
+      #view { flex: 1; position: relative; }
+      #view canvas { display: block; }
+      h3, h4 { margin: 4px 0; }
+      a { color: #9cf; }
+      select, button, input { padding: 5px; background: #2a3248; color: #eee; border: 1px solid #3a4562; border-radius: 6px; font: inherit; }
+      button { cursor: pointer; }
+      label { display: flex; flex-direction: column; gap: 3px; }
+      .row { display: flex; gap: 6px; }
+      .row > * { flex: 1; min-width: 0; }
+      .vec { display: flex; gap: 4px; }
+      .vec input { width: 100%; min-width: 0; }
+      label.check { flex-direction: row; align-items: center; }
+      label.check input { flex: none; }
+      input[type="color"] { width: 100%; height: 30px; padding: 0; }
+      #list { display: flex; flex-direction: column; gap: 3px; }
+      .item { text-align: left; }
+      .item.active { background: #6c8cff; color: #000; }
+      small { color: #8892b0; }
+    </style>
+  </head>
+  <body>
+    <div id="left">
+      <h3>Parts</h3>
+      <div><a href="/">← Game</a> · <a href="/paint.html">Paint shop</a></div>
+      <div class="row"><select id="newShape"></select><button id="add">Add</button></div>
+      <div class="row"><button id="dup">Duplicate</button><button id="del">Delete</button><button id="undo">Undo</button></div>
+      <div id="list"></div>
+      <div class="row"><button id="export">Export</button><button id="import">Import</button></div>
+      <button id="reset">Reset to default Tiger</button>
+      <input id="file" type="file" accept="application/json" hidden />
+      <small>Right-drag: orbit · Wheel: zoom · Click a part to select it.<br />Axes: red = X (left), green = Y (up), blue = Z (front). Changes save automatically.</small>
+    </div>
+    <div id="view"></div>
+    <div id="props"></div>
+    <script type="module" src="/src/modeler/modeler.js"></script>
+  </body>
+</html>
