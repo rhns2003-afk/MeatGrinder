@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { buildTiger } from "./shared/tankModel.js";
 import { loadSkins } from "./shared/skins.js";
 import { SmokeSystem } from "./shared/smoke.js";
+import { initModel } from "./shared/modelData.js";
 
 // ---------- Low-res rendering ----------
 const LOW_H = 180;     // internal render height in pixels
@@ -97,6 +98,7 @@ function angleDiff(from, to) {
 }
 
 async function main() {
+  await initModel();
   const skins = await loadSkins("tiger-p1");
   const tank = buildTiger(skins);
   scene.add(tank.root);

@@ -85,17 +85,30 @@ export function defaultModel() {
   };
 }
 
-export function loadModel() {
+let bundled = null; // the model committed in public/models/tiger.json
+
+export async function initModel() {
   try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) {
-      const m = normalizeModel(JSON.parse(raw));
-      if (m.parts.length) return m;
-    }
+    const res = await fetch("/models/tiger.json");
+    if (res.ok) bundled = normalizeModel(await res.json());
   } catch {
-    /* fall through to the default */
+    /* no bundled file: fall back to the default */
   }
-  return defaultModel();
+}
+
+export function loadModel({ useLocal = true } = {}) {
+  if (useLocal) {
+    try {
+      const raw = localStorage.getItem(KEY);
+      if (raw) {
+        const m = normalizeModel(JSON.parse(raw));
+        if (m.parts.length) return m;
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  return bundled ?? defaultModel();
 }
 
 export function saveModel(m) {
