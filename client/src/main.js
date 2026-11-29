@@ -20,10 +20,67 @@ const target = new THREE.WebGLRenderTarget(320, LOW_H, {
 
 const screenScene = new THREE.Scene();
 const screenCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-const quad = new THREE.Mesh(
-  new THREE.PlaneGeometry(2, 2),
-  new THREE.MeshBasicMaterial({ map: target.texture })
-);
+const post = new THREE.ShaderMaterial({
+  uniforms: {
+    tMap: { value: target.texture },
+    uSize: { value: new THREE.Vector2(320, LOW_H) }, // internal pixels, set in resize()
+    uSeed: { value: 0 },
+    uOn: { value: 1 },       // P toggles
+    uLevels: { value: 8 },   // shades per colour channel (fewer = harsher)
+    uDither: { value: 1 },   // 0 = hard bands, 1 = full dither
+    uGrain: { value: 0.04 }, // 0 = none
+    uVignette: { value: 0.35 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tMap;
+    uniform vec2 uSize;
+    uniform float uSeed, uOn, uLevels, uDither, uGrain, uVignette;
+    varying vec2 vUv;
+
+    // 4x4 ordered (Bayer) threshold, values 0..15/16
+    float bayer2(vec2 a) { a = floor(a); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
+    float bayer4(vec2 a) { return bayer2(0.5 * a) * 0.25 + bayer2(a); }
+
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+
+    void main() {
+      vec3 c = texture2D(tMap, vUv).rgb;
+      c = pow(c, vec3(1.0 / 2.2)); // linear -> display colour, so the dither is perceptually even
+
+      if (uOn > 0.5) {
+        vec2 px = floor(vUv * uSize); // internal pixel coordinate: the pattern is fixed to the screen
+
+        // cold, slightly washed-out grade
+        float l = dot(c, vec3(0.299, 0.587, 0.114));
+        c = mix(vec3(l), c, 0.85) * vec3(0.96, 1.0, 1.05);
+
+        // limit colours with ordered dithering
+        float steps = uLevels - 1.0;
+        vec3 v = clamp(c, 0.0, 1.0) * steps;
+        vec3 lo = floor(v);
+        float thr = mix(0.5, bayer4(px) + 0.03125, uDither);
+        c = (lo + step(vec3(thr), v - lo)) / steps;
+
+        // film grain, refreshed a few times a second
+        c += (hash(px + uSeed) - 0.5) * uGrain;
+
+        // vignette
+        c *= 1.0 - uVignette * smoothstep(0.35, 0.85, distance(vUv, vec2(0.5)));
+      }
+
+      gl_FragColor = vec4(c, 1.0);
+    }
+  `,
+});
+
+const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), post);
 screenScene.add(quad);
 
 // ---------- World ----------
@@ -56,7 +113,8 @@ const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
 const CAM_OFFSET = new THREE.Vector3(25, 25, 25); // (1,1,1) direction = classic isometric
 
 function resize() {
-  const scale = Math.max(1, Math.round(window.innerHeight / LOW_H)); // whole number only
+  const dpr = window.devicePixelRatio || 1;
+  const scale = Math.max(1, Math.round((window.innerHeight * dpr) / LOW_H)); // device pixels per game pixel
   W = Math.ceil(window.innerWidth / scale);
   H = Math.ceil(window.innerHeight / scale);
 
@@ -66,6 +124,7 @@ function resize() {
 
   // Render 1 extra pixel on every side so the sub-pixel shift never shows an edge
   target.setSize(W + 2, H + 2);
+  post.uniforms.uSize.value.set(W + 2, H + 2);
   quad.scale.set((W + 2) / W, (H + 2) / H, 1);
 
   const hw = ((W + 2) * TEXEL) / 2;
@@ -134,6 +193,9 @@ async function main() {
     if (e.code !== "KeyI" || e.repeat) return;
     engineOn = !engineOn;
     startTimer = engineOn ? STARTUP_TIME : 0;
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "KeyP" && !e.repeat) post.uniforms.uOn.value = 1 - post.uniforms.uOn.value;
   });
 
   const emitTimers = new Array(16).fill(0); // one per exhaust
@@ -237,6 +299,7 @@ async function main() {
     quad.position.set((((sx - cx) / TEXEL) * 2) / W, (((sy - cy) / TEXEL) * 2) / H, 0);
 
     // Render the scene small, then show it big
+    post.uniforms.uSeed.value = Math.floor(performance.now() / 100) % 1000; // new grain 10x per second
     renderer.setRenderTarget(target);
     renderer.render(scene, camera);
     renderer.setRenderTarget(null);
