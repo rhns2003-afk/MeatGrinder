@@ -1,12 +1,12 @@
 import * as THREE from "three";
-import { TILES, OUTSIDE } from "../shared/tiles.js";
+import { TILES, OUTSIDE, BUILDING_TILES } from "../shared/tiles.js";
+import { HULL_CIRCLES, HULL_RADIUS } from "./hull.js";
+import { buildHut, buildHouse, buildChurch, buildBridgeTile, buildBridgeDebris } from "./buildings.js";
+import { PropField, PROP_DEFS, campLayout } from "./props.js";
 
 const GROUND_NOISE = 3; // speckle in the ground texture. 0 = perfectly flat (calmest)
 const TEX_PX = 8;       // texture pixels per tile side
-
-// Hull collision: three circles along the tank's length
-const HULL_CIRCLES = [-1.9, 0, 1.9];
-const HULL_RADIUS = 1.5;
+const BUILDERS = { hut: buildHut, house: buildHouse, church: buildChurch };
 
 // ---------- Loading ----------
 export async function loadMission(url) {
@@ -27,6 +27,9 @@ function normalizeMission(m) {
     rows: grid.length,
     grid,
     props: Array.isArray(m.props) ? m.props : [],
+    scatter: Array.isArray(m.scatter) ? m.scatter : [],
+    camps: (m.camps ?? []).map((c) => ({ supply: true, radius: 10, mirror: false, ...c })),
+    objectives: Array.isArray(m.objectives) ? m.objectives : [],
     playerSpawns: m.playerSpawns?.length
       ? m.playerSpawns
       : [{ x: (cols * tileSize) / 2, z: (grid.length * tileSize) / 2, heading: 0 }],
@@ -44,7 +47,13 @@ export function tileAt(m, x, z) {
   return tileAtCell(m, Math.floor(x / m.tileSize), Math.floor(z / m.tileSize));
 }
 
-// ---------- Collision ----------
+// Change one tile while the game is running (a bridge falling into the river, say)
+export function setTile(m, col, row, ch) {
+  const line = m.grid[row];
+  m.grid[row] = line.slice(0, col) + ch + line.slice(col + 1);
+}
+
+// ---------- Collision with the tile grid ----------
 // Pushes `pos` (a Vector3) out of any solid tile. Returns true if it had to push.
 export function collide(m, pos, heading) {
   const ts = m.tileSize;
@@ -103,8 +112,37 @@ export function collide(m, pos, heading) {
   return pushed;
 }
 
+// ---------- Finding things in the grid ----------
+// Groups touching tiles of the same kind (4-way). Used for bridges and buildings.
+function groupTiles(m, matches) {
+  const seen = new Set();
+  const groups = [];
+  for (let r = 0; r < m.rows; r++) {
+    for (let c = 0; c < m.cols; c++) {
+      const ch = m.grid[r][c];
+      if (!matches(ch) || seen.has(r * m.cols + c)) continue;
+      const tiles = [];
+      const stack = [[c, r]];
+      seen.add(r * m.cols + c);
+      while (stack.length) {
+        const [cc, rr] = stack.pop();
+        tiles.push([cc, rr]);
+        for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const nc = cc + dc, nr = rr + dr;
+          if (nc < 0 || nr < 0 || nc >= m.cols || nr >= m.rows) continue;
+          if (m.grid[nr][nc] !== ch || seen.has(nr * m.cols + nc)) continue;
+          seen.add(nr * m.cols + nc);
+          stack.push([nc, nr]);
+        }
+      }
+      groups.push({ ch, tiles });
+    }
+  }
+  return groups;
+}
+
 // ---------- Building the 3D world ----------
-// Small seeded random generator, so trees land in the same places every load
+// Small seeded random generator, so the world is the same on every load
 function rng(seed) {
   return () => {
     seed |= 0;
@@ -151,44 +189,8 @@ function groundTexture(m, rand) {
 
 const lambert = (color) => new THREE.MeshLambertMaterial({ color });
 
-// Hand-built props. To add one, add an entry here and use its name in the mission file.
-const PROP_BUILDERS = {
-  rock() {
-    const mesh = new THREE.Mesh(new THREE.DodecahedronGeometry(1, 0), lambert(0x7b8590));
-    mesh.scale.set(1.6, 0.9, 1.3);
-    mesh.position.y = 0.6;
-    return mesh;
-  },
-  sandbags() {
-    const g = new THREE.Group();
-    const bag = lambert(0x8a7f5f);
-    for (let row = 0; row < 2; row++) {
-      for (let i = 0; i < 5 - row; i++) {
-        const s = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.45, 0.6), bag);
-        s.position.set((i - (4 - row) / 2) * 1.15, 0.22 + row * 0.46, 0);
-        g.add(s);
-      }
-    }
-    return g;
-  },
-  wreck() {
-    const g = new THREE.Group();
-    const burnt = lambert(0x2a2623);
-    const hull = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.9, 4.6), burnt);
-    hull.position.y = 0.8;
-    const turret = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.7, 1.9), burnt);
-    turret.position.set(0, 1.6, -0.2);
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 2.8, 6), burnt);
-    barrel.rotation.x = Math.PI / 2 + 0.12;
-    barrel.position.set(0, 1.7, 2.0);
-    g.add(hull, turret, barrel);
-    g.rotation.z = 0.08; // sitting at a slight angle
-    return g;
-  },
-};
-
 export function buildWorld(m) {
-  const world = new THREE.Group();
+  const group = new THREE.Group();
   const ts = m.tileSize;
   const rand = rng(1944);
 
@@ -197,11 +199,7 @@ export function buildWorld(m) {
   groundGeo.rotateX(-Math.PI / 2);
   const ground = new THREE.Mesh(groundGeo, new THREE.MeshLambertMaterial({ map: groundTexture(m, rand) }));
   ground.position.set((m.cols * ts) / 2, 0, (m.rows * ts) / 2);
-  world.add(ground);
-
-  // Gather the cells of each object type
-  const cells = { T: [], "#": [], H: [] };
-  m.grid.forEach((row, r) => [...row].forEach((ch, c) => cells[ch]?.push([c, r])));
+  group.add(ground);
 
   // Draws many copies of one shape in a single draw call
   const dummy = new THREE.Object3D();
@@ -219,67 +217,140 @@ export function buildWorld(m) {
     mesh.instanceMatrix.needsUpdate = true;
     mesh.instanceColor.needsUpdate = true;
     mesh.frustumCulled = false;
-    world.add(mesh);
+    group.add(mesh);
   }
 
-  // Pine trees: 2 or 3 per forest tile
+  // Pine trees (2 or 3 per forest tile) and ruined wall blocks
   const treeGeo = new THREE.ConeGeometry(1.3, 4.5, 6);
-  treeGeo.translate(0, 2.25, 0); // base sits on the ground
+  treeGeo.translate(0, 2.25, 0);
   const dark = new THREE.Color(0x2a4535);
   const light = new THREE.Color(0x3d5c48);
+  const wallColor = new THREE.Color(0x6e6a66);
   const trees = [];
-  for (const [c, r] of cells.T) {
-    const n = 2 + Math.floor(rand() * 2);
-    for (let i = 0; i < n; i++) {
-      const s = 0.8 + rand() * 0.6;
-      trees.push({
-        pos: [(c + 0.2 + rand() * 0.6) * ts, 0, (r + 0.2 + rand() * 0.6) * ts],
-        rot: rand() * Math.PI * 2,
-        scale: [s, s, s],
-        color: dark.clone().lerp(light, rand()),
-      });
+  const walls = [];
+  for (let r = 0; r < m.rows; r++) {
+    for (let c = 0; c < m.cols; c++) {
+      const ch = m.grid[r][c];
+      if (ch === "T") {
+        const n = 2 + Math.floor(rand() * 2);
+        for (let i = 0; i < n; i++) {
+          const s = 0.8 + rand() * 0.6;
+          trees.push({
+            pos: [(c + 0.2 + rand() * 0.6) * ts, 0, (r + 0.2 + rand() * 0.6) * ts],
+            rot: rand() * Math.PI * 2,
+            scale: [s, s, s],
+            color: dark.clone().lerp(light, rand()),
+          });
+        }
+      } else if (ch === "#") {
+        const h = 1.6 + rand() * 1.2;
+        walls.push({
+          pos: [(c + 0.5) * ts, h / 2, (r + 0.5) * ts],
+          scale: [ts * 0.9, h, ts * 0.9],
+          color: wallColor.clone().offsetHSL(0, 0, (rand() - 0.5) * 0.06),
+        });
+      }
     }
   }
   instance(treeGeo, trees);
+  instance(new THREE.BoxGeometry(1, 1, 1), walls);
 
-  // Ruined wall blocks, each a different height
-  const wallColor = new THREE.Color(0x6e6a66);
-  instance(
-    new THREE.BoxGeometry(1, 1, 1),
-    cells["#"].map(([c, r]) => {
-      const h = 1.6 + rand() * 1.2;
-      return {
-        pos: [(c + 0.5) * ts, h / 2, (r + 0.5) * ts],
-        scale: [ts * 0.9, h, ts * 0.9],
-        color: wallColor.clone().offsetHSL(0, 0, (rand() - 0.5) * 0.06),
-      };
-    })
-  );
-
-  // Houses: a body and a pointed roof
-  const houseBody = [];
-  const houseRoof = [];
-  for (const [c, r] of cells.H) {
-    const x = (c + 0.5) * ts;
-    const z = (r + 0.5) * ts;
-    houseBody.push({ pos: [x, 1.5, z], scale: [ts * 0.95, 3, ts * 0.95], color: new THREE.Color(0x7d746b) });
-    houseRoof.push({ pos: [x, 3.9, z], scale: [1, 1, 1], color: new THREE.Color(0xe4eaf0) });
+  // Buildings: touching tiles of the same letter become one building
+  let variant = 0;
+  for (const { ch, tiles } of groupTiles(m, (c) => c in BUILDING_TILES)) {
+    const cols = tiles.map((t) => t[0]);
+    const rows = tiles.map((t) => t[1]);
+    const minC = Math.min(...cols), maxC = Math.max(...cols);
+    const minR = Math.min(...rows), maxR = Math.max(...rows);
+    const w = (maxC - minC + 1) * ts;
+    const d = (maxR - minR + 1) * ts;
+    const obj = BUILDERS[BUILDING_TILES[ch]](w * 0.94, d * 0.94, variant++);
+    obj.position.set(((minC + maxC + 1) / 2) * ts, 0, ((minR + maxR + 1) / 2) * ts);
+    group.add(obj);
   }
-  instance(new THREE.BoxGeometry(1, 1, 1), houseBody);
-  instance(new THREE.ConeGeometry(ts * 0.66, 1.8, 4).rotateY(Math.PI / 4), houseRoof);
 
-  // Props
-  for (const p of m.props) {
-    const build = PROP_BUILDERS[p.type];
-    if (!build) {
-      console.warn("Unknown prop type:", p.type);
-      continue;
+  // Bridges: each group of bridge tiles is one bridge that can be destroyed
+  const bridges = groupTiles(m, (c) => c === "b").map((g, i) => ({
+    id: `bridge${i + 1}`,
+    tiles: g.tiles,
+    alive: true,
+    group: new THREE.Group(),
+  }));
+  for (const b of bridges) {
+    for (const [c, r] of b.tiles) {
+      const water = (dc, dr) => tileAtCell(m, c + dc, r + dr) === TILES["~"];
+      const tile = buildBridgeTile(ts, { n: water(0, -1), s: water(0, 1), e: water(1, 0), w: water(-1, 0) });
+      tile.position.set((c + 0.5) * ts, 0, (r + 0.5) * ts);
+      b.group.add(tile);
     }
-    const obj = build();
-    obj.position.set(p.x, obj.position.y, p.z);
-    obj.rotation.y = p.rot ?? 0;
-    world.add(obj);
+    group.add(b.group);
   }
 
-  return world;
+  // Props: hand-placed ones, camp pieces, then random scatter
+  const props = new PropField(group);
+  for (const p of m.props) props.add(p.type, p.x, p.z, p.rot ?? 0, rand);
+  for (const camp of m.camps) {
+    for (const [type, dx, dz, rot] of campLayout(camp.mirror)) {
+      props.add(type, camp.x + dx, camp.z + dz, rot, rand);
+    }
+  }
+
+  const keepClear = [...m.playerSpawns, ...m.camps];
+  const nearKeepClear = (x, z) => keepClear.some((k) => Math.hypot(k.x - x, k.z - z) < 11);
+  const openArea = (c, r) => {
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) if (tileAtCell(m, c + dc, r + dr).solid) return false;
+    return true;
+  };
+
+  for (const s of m.scatter) {
+    const allowed = s.tiles ?? ".,";
+    const needsOpen = !!PROP_DEFS[s.type]?.solid; // big solid props must never wall off a passage
+    let placed = 0;
+    for (let tries = 0; placed < s.count && tries < s.count * 40; tries++) {
+      const x = rand() * m.cols * ts;
+      const z = rand() * m.rows * ts;
+      const c = Math.floor(x / ts), r = Math.floor(z / ts);
+      if (!allowed.includes(m.grid[r][c])) continue;
+      if (needsOpen && !openArea(c, r)) continue;
+      if (nearKeepClear(x, z)) continue;
+      if (props.add(s.type, x, z, rand() * Math.PI * 2, rand)) placed++;
+    }
+  }
+
+  // ---------- Things the game can do to the world ----------
+  function destroyBridge(id) {
+    const b = bridges.find((x) => x.id === id);
+    if (!b || !b.alive) return false;
+    b.alive = false;
+    group.remove(b.group);
+    for (const [c, r] of b.tiles) {
+      setTile(m, c, r, "~"); // now it's water again, so it blocks
+      const debris = buildBridgeDebris(ts);
+      debris.position.set((c + 0.5) * ts, 0, (r + 0.5) * ts);
+      group.add(debris);
+    }
+    return true;
+  }
+
+  function nearestBridge(x, z) {
+    let best = null;
+    let bestD = Infinity;
+    for (const b of bridges) {
+      if (!b.alive) continue;
+      for (const [c, r] of b.tiles) {
+        const d = Math.hypot((c + 0.5) * ts - x, (r + 0.5) * ts - z);
+        if (d < bestD) { bestD = d; best = b; }
+      }
+    }
+    return best ? { id: best.id, distance: bestD } : null;
+  }
+
+  return {
+    group,
+    bridges,
+    destroyBridge,
+    nearestBridge,
+    // Solid props push the tank, crushable ones collapse. Returns { pushed, crushed: [...] }.
+    update: (pos, heading, dt) => props.update(pos, heading, dt),
+  };
 }

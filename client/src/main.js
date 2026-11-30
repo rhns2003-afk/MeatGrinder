@@ -4,6 +4,7 @@ import { loadSkins } from "./shared/skins.js";
 import { SmokeSystem } from "./shared/smoke.js";
 import { initModel } from "./shared/modelData.js";
 import { loadMission, buildWorld, collide, tileAt } from "./game/mission.js";
+import { createTankState, stepFuel, serviceTick, debugDamage, LIMITS } from "./game/tankState.js";
 
 // ---------- Low-res rendering ----------
 const LOW_H = 270;     // internal render height in pixels
@@ -156,7 +157,8 @@ function angleDiff(from, to) {
 async function main() {
   await initModel();
   const mission = await loadMission("/missions/mission1.json");
-  scene.add(buildWorld(mission));
+  const world = buildWorld(mission);
+  scene.add(world.group);
   const skins = await loadSkins("tiger-p1");
   const tank = buildTiger(skins);
   scene.add(tank.root);
@@ -172,6 +174,9 @@ async function main() {
 
   let heading = spawn.heading ?? 0;
   let speed = 0;
+  const state = createTankState();
+  const status = document.getElementById("status");
+  let complete = false;
 
   // Engine state
   let engineOn = true;
@@ -180,8 +185,18 @@ async function main() {
 
   window.addEventListener("keydown", (e) => {
     if (e.code !== "KeyI" || e.repeat) return;
+    if (!engineOn && state.fuel <= 0) return; // no fuel, no start
     engineOn = !engineOn;
     startTimer = engineOn ? STARTUP_TIME : 0;
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.repeat) return;
+    if (e.code === "KeyK") debugDamage(state); // TEST: lose ammo, fuel and a crew member
+    if (e.code === "KeyB") {                   // TEST: blow up the nearest bridge
+      const p = tank.root.position;
+      const b = world.nearestBridge(p.x, p.z);
+      if (b) world.destroyBridge(b.id);
+    }
   });
   window.addEventListener("keydown", (e) => {
     if (e.code === "KeyP" && !e.repeat) post.uniforms.uOn.value = 1 - post.uniforms.uOn.value;
@@ -199,6 +214,9 @@ async function main() {
 
     if (engineOn && startTimer > 0) startTimer = Math.max(0, startTimer - dt);
     const running = engineOn && startTimer === 0;
+    // Fuel: a little at idle, more under load. An empty tank stalls the engine.
+    stepFuel(state, dt, running, Math.abs(speed) / MAX_SPEED);
+    if (state.fuel <= 0 && engineOn) { engineOn = false; startTimer = 0; }
 
     // Drive (only while the engine is running)
     const throttle = running ? (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0) : 0;
@@ -213,6 +231,17 @@ async function main() {
     tank.root.position.z += Math.cos(heading) * speed * dt;
     // Push the tank out of walls, trees, houses and water
     if (collide(mission, tank.root.position, heading)) speed *= Math.max(0, 1 - 6 * dt);
+    // Solid props block the tank; shrubs and rubble collapse under it
+    const hit = world.update(tank.root.position, heading, dt);
+    if (hit.pushed) speed *= Math.max(0, 1 - 6 * dt);
+    for (const c of hit.crushed) {
+      for (let i = 0; i < 6; i++) {
+        smoke.emit(new THREE.Vector3(c.x, 0.4, c.z), {
+          vel: new THREE.Vector3((Math.random() - 0.5) * 1.6, 0.8 + Math.random() * 0.8, (Math.random() - 0.5) * 1.6),
+          size0: 0.2, size1: 0.8, life: 0.8, alpha: 0.5, shade: 0.95,
+        });
+      }
+    }
     tank.root.rotation.y = heading;
     // Each track moves at its own speed: steering slows one side and speeds up the other
     const omega = steer * HULL_TURN;
@@ -273,6 +302,36 @@ async function main() {
 
     engineLabel.textContent =
       "ENGINE: " + (!engineOn ? "OFF" : startTimer > 0 ? "STARTING" : "ON");
+    // ---------- Supply camps ----------
+    const tp = tank.root.position;
+    const camp = mission.camps.find((c) => c.supply && Math.hypot(c.x - tp.x, c.z - tp.z) < c.radius);
+    const stopped = Math.abs(speed) < 0.6;
+    const doing = camp && stopped ? serviceTick(state, dt, !engineOn) : [];
+
+    // ---------- Objective ----------
+    let objective = "";
+    for (const o of mission.objectives) {
+      if (o.type !== "reachCamp") continue;
+      const goal = mission.camps.find((c) => c.id === o.camp);
+      if (!goal) continue;
+      const dist = Math.hypot(goal.x - tp.x, goal.z - tp.z);
+      if (dist < goal.radius * 0.6) complete = true;
+      objective = complete ? `MISSION COMPLETE: you reached the ${goal.name}` : `OBJECTIVE: ${o.text} (${Math.round(dist)} m)`;
+    }
+
+    // ---------- HUD ----------
+    const notes = [];
+    if (camp && !stopped) notes.push("stop to resupply");
+    if (camp && stopped && engineOn && state.fuel < LIMITS.fuel) notes.push("engine off (I) to refuel");
+    notes.push(...doing);
+    if (camp && !notes.length) notes.push("fully stocked");
+    const crew = Object.entries(state.crew).map(([r, s]) => `${r.slice(0, 3).toUpperCase()} ${s}`).join(" · ");
+    status.textContent = [
+      objective,
+      `FUEL ${Math.round(state.fuel)}/${LIMITS.fuel} L   AMMO ${Math.floor(state.ammo)}/${LIMITS.ammo}` + (state.fuel <= 0 ? "   OUT OF FUEL" : ""),
+      `CREW ${crew}`,
+      camp ? `${camp.name}: ${notes.join(" · ")}` : "",
+    ].filter(Boolean).join("\n");
 
     // Camera follows the tank, snapped to the pixel grid
     const p = tank.root.position;
