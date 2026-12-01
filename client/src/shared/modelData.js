@@ -85,11 +85,11 @@ export function defaultModel() {
   };
 }
 
-let bundled = null; // the model committed in public/models/tiger.json
+let bundled = null; // the current model committed in public/models/tiger-model.json
 
 export async function initModel() {
   try {
-    const res = await fetch("/models/tiger.json");
+    const res = await fetch("/models/tiger-model.json");
     if (res.ok) bundled = normalizeModel(await res.json());
   } catch {
     /* no bundled file: fall back to the default */

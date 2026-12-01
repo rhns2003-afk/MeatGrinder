@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { buildTiger } from "./shared/tankModel.js";
 import { loadSkins } from "./shared/skins.js";
 import { SmokeSystem } from "./shared/smoke.js";
-import { initModel } from "./shared/modelData.js";
+import { initModel, loadModel } from "./shared/modelData.js";
 import { loadMission, buildWorld, collide, tileAt } from "./game/mission.js";
 import { createTankState, stepFuel, serviceTick, debugDamage, LIMITS } from "./game/tankState.js";
 import { capabilities, resolveHit } from "./game/damage.js";
@@ -160,7 +160,9 @@ async function main() {
   const world = buildWorld(mission);
   scene.add(world.group);
   const skins = await loadSkins("tiger-p1");
-  const tank = buildTiger(skins);
+  // Gameplay always uses the deployed bundled model; the modeler can still
+  // use its localStorage draft without overriding the public game model.
+  const tank = buildTiger(skins, loadModel({ useLocal: false }));
   scene.add(tank.root);
   // Visualize the same rectangular footprint used by world collision checks.
   const hitbox = new THREE.Group();
