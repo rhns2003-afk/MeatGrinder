@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buildTiger, SKIN_W, SKIN_H } from "../shared/tankModel.js";
 import { loadSkins, saveSkins } from "../shared/skins.js";
+import { initModel, loadModel } from "../shared/modelData.js";
 
 const $ = (id) => document.getElementById(id);
 const view = $("view");
@@ -43,8 +44,10 @@ resize();
 
 // ---------- State ----------
 let slot = "tiger-p1";
+await initModel();
 let skins = await loadSkins(slot);
-const tank = buildTiger(skins);
+// Paint the deployed bundled model, not an older model saved in this browser.
+const tank = buildTiger(skins, loadModel({ useLocal: false }));
 scene.add(tank.root);
 
 let tool = "brush";
