@@ -5,6 +5,10 @@ import { SmokeSystem } from "./shared/smoke.js";
 import { initModel } from "./shared/modelData.js";
 import { loadMission, buildWorld, collide, tileAt } from "./game/mission.js";
 import { createTankState, stepFuel, serviceTick, debugDamage, LIMITS } from "./game/tankState.js";
+import { capabilities, resolveHit } from "./game/damage.js";
+import { HULL_HALF_WIDTH, HULL_HALF_LENGTH, HULL_CENTER_OFFSET } from "./game/hull.js";
+import { TIGER_TUNING } from "./game/tankTuning.js";
+import { EngineAudio } from "./shared/engineAudio.js";
 
 // ---------- Low-res rendering ----------
 const LOW_H = 270;     // internal render height in pixels
@@ -139,10 +143,6 @@ const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const aimPoint = new THREE.Vector3();
 
 // ---------- Tank ----------
-const MAX_SPEED = 6;     // units per second
-const ACCEL = 8;
-const HULL_TURN = 1.2;   // radians per second
-const TURRET_TURN = 0.9; // slow on purpose: a Tiger turret is heavy
 const TRACK_GAUGE = 1.55;  // distance from the tank's centre to each track (metres)
 const WHEEL_RADIUS = 0.4;
 const TRACK_SCROLL = 1;    // 0 turns off the track texture scrolling, 0.5 halves it
@@ -162,6 +162,27 @@ async function main() {
   const skins = await loadSkins("tiger-p1");
   const tank = buildTiger(skins);
   scene.add(tank.root);
+  // Visualize the same rectangular footprint used by world collision checks.
+  const hitbox = new THREE.Group();
+  const hitboxMaterial = new THREE.LineBasicMaterial({
+    color: 0x39ff88, side: THREE.DoubleSide, transparent: true, opacity: 0.9,
+    depthWrite: false,
+  });
+  const outline = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(-HULL_HALF_WIDTH, 0.08, HULL_CENTER_OFFSET - HULL_HALF_LENGTH),
+    new THREE.Vector3(HULL_HALF_WIDTH, 0.08, HULL_CENTER_OFFSET - HULL_HALF_LENGTH),
+    new THREE.Vector3(HULL_HALF_WIDTH, 0.08, HULL_CENTER_OFFSET + HULL_HALF_LENGTH),
+    new THREE.Vector3(-HULL_HALF_WIDTH, 0.08, HULL_CENTER_OFFSET + HULL_HALF_LENGTH),
+  ]);
+  hitbox.add(new THREE.LineLoop(outline, hitboxMaterial));
+  hitbox.visible = false;
+  tank.root.add(hitbox);
+  const hitboxToggle = document.getElementById("hitbox-toggle");
+  hitboxToggle.addEventListener("click", () => {
+    hitbox.visible = !hitbox.visible;
+    hitboxToggle.setAttribute("aria-pressed", String(hitbox.visible));
+    hitboxToggle.textContent = hitbox.visible ? "Hide tank collision shape" : "Show tank collision shape";
+  });
   const spawn = mission.playerSpawns[0];
   tank.root.position.set(spawn.x, 0, spawn.z);
   // Which side each animated part is on (left = +X)
@@ -175,6 +196,7 @@ async function main() {
   let heading = spawn.heading ?? 0;
   let speed = 0;
   const state = createTankState();
+  const engineAudio = new EngineAudio();
   const status = document.getElementById("status");
   let complete = false;
 
@@ -183,15 +205,30 @@ async function main() {
   let startTimer = 0; // seconds left while the engine is starting
   const STARTUP_TIME = 1.2;
 
+  const unlockAudio = () => {
+    engineAudio.unlock();
+    engineAudio.setEngineOn(engineOn);
+    window.removeEventListener("keydown", unlockAudio);
+    window.removeEventListener("pointerdown", unlockAudio);
+  };
+  window.addEventListener("keydown", unlockAudio);
+  window.addEventListener("pointerdown", unlockAudio);
+
   window.addEventListener("keydown", (e) => {
     if (e.code !== "KeyI" || e.repeat) return;
     if (!engineOn && state.fuel <= 0) return; // no fuel, no start
     engineOn = !engineOn;
     startTimer = engineOn ? STARTUP_TIME : 0;
+    engineAudio.setEngineOn(engineOn, engineOn);
   });
   window.addEventListener("keydown", (e) => {
     if (e.repeat) return;
-    if (e.code === "KeyK") debugDamage(state); // TEST: lose ammo, fuel and a crew member
+    if (e.code === "KeyK") {
+      // Temporary combat hook: press K to simulate a frontal hit while combat is built.
+      debugDamage(state);
+      const result = resolveHit(state, { zone: "hull", face: "front", cosInc: 1, pen: 120 });
+      state.lastHit = result;
+    }
     if (e.code === "KeyB") {                   // TEST: blow up the nearest bridge
       const p = tank.root.position;
       const b = world.nearestBridge(p.x, p.z);
@@ -211,21 +248,43 @@ async function main() {
 
   function frame() {
     const dt = Math.min(clock.getDelta(), 0.05);
+    const abilities = capabilities(state);
 
     if (engineOn && startTimer > 0) startTimer = Math.max(0, startTimer - dt);
     const running = engineOn && startTimer === 0;
     // Fuel: a little at idle, more under load. An empty tank stalls the engine.
-    stepFuel(state, dt, running, Math.abs(speed) / MAX_SPEED);
-    if (state.fuel <= 0 && engineOn) { engineOn = false; startTimer = 0; }
+    stepFuel(state, dt, running, Math.abs(speed) / TIGER_TUNING.forwardTopSpeed);
+    if (state.fuel <= 0 && engineOn) {
+      engineOn = false;
+      startTimer = 0;
+      engineAudio.setEngineOn(false);
+    }
 
     // Drive (only while the engine is running)
     const throttle = running ? (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0) : 0;
     const steer = running ? (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0) : 0;
     const terrain = 1; // YOUR TURN: the speed multiplier of the tile under the tank
-    const targetSpeed = throttle * MAX_SPEED * terrain;
-    const maxChange = (running ? ACCEL : ACCEL * 0.6) * dt; // coasts down when the engine is off
+    const speedLimit = throttle < 0 ? TIGER_TUNING.reverseTopSpeed : TIGER_TUNING.forwardTopSpeed;
+    const targetSpeed = abilities.canDrive && (throttle >= 0 || abilities.canReverse)
+      ? throttle * speedLimit * terrain * abilities.speedMul
+      : 0;
+    const acceleration = throttle < 0
+      ? TIGER_TUNING.reverseAcceleration
+      : throttle > 0
+        ? TIGER_TUNING.forwardAcceleration
+        : TIGER_TUNING.coastingDeceleration;
+    const maxChange = (running ? acceleration : TIGER_TUNING.coastingDeceleration) * dt;
     speed += THREE.MathUtils.clamp(targetSpeed - speed, -maxChange, maxChange);
-    heading += steer * HULL_TURN * dt;
+    // Opposite-direction input is braking until the tank stops, not engine load.
+    const braking = Math.abs(speed) > 0.001 && throttle * speed < 0;
+    const audioLoad = running && !braking
+      ? THREE.MathUtils.clamp(Math.abs(speed) / TIGER_TUNING.forwardTopSpeed + Math.abs(throttle) * 0.55, 0, 1)
+      : 0;
+    const engineLoad = running
+      ? THREE.MathUtils.clamp(Math.abs(speed) / TIGER_TUNING.forwardTopSpeed + Math.abs(throttle) * 0.55, 0, 1)
+      : 0;
+    engineAudio.update(startTimer > 0, audioLoad);
+    heading += steer * TIGER_TUNING.hullTurnRate * abilities.turnMul * dt;
 
     tank.root.position.x += Math.sin(heading) * speed * dt;
     tank.root.position.z += Math.cos(heading) * speed * dt;
@@ -244,7 +303,7 @@ async function main() {
     }
     tank.root.rotation.y = heading;
     // Each track moves at its own speed: steering slows one side and speeds up the other
-    const omega = steer * HULL_TURN;
+    const omega = steer * TIGER_TUNING.hullTurnRate * abilities.turnMul;
     const sideSpeed = (side) => speed - side * omega * TRACK_GAUGE;
 
     for (const t of tracks) {
@@ -264,14 +323,15 @@ async function main() {
         aimPoint.z - tank.root.position.z
       );
       const diff = angleDiff(heading + tank.turret.rotation.y, wanted);
-      const step = TURRET_TURN * (running ? 1 : 0.35) * dt;
+      const engineTurretMultiplier = running ? 1 : TIGER_TUNING.turretTurnRateEngineOffMultiplier;
+      const step = TIGER_TUNING.turretTurnRate * abilities.turretMul * engineTurretMultiplier * dt;
       tank.turret.rotation.y += THREE.MathUtils.clamp(diff, -step, step);
     }
 
     // ---------- Exhaust smoke ----------
     tank.root.updateMatrixWorld(true); // so exhaust positions are current
     const load = running
-      ? THREE.MathUtils.clamp(Math.abs(speed) / MAX_SPEED + Math.abs(steer) * 0.3, 0, 1)
+      ? THREE.MathUtils.clamp(engineLoad + Math.abs(steer) * 0.3, 0, 1)
       : 0;
 
     let rate = 0; // puffs per second, per exhaust
@@ -324,6 +384,8 @@ async function main() {
     if (camp && !stopped) notes.push("stop to resupply");
     if (camp && stopped && engineOn && state.fuel < LIMITS.fuel) notes.push("engine off (I) to refuel");
     notes.push(...doing);
+    if (state.lastHit) notes.push(`LAST HIT: ${state.lastHit.result.toUpperCase()}${state.lastHit.effects.length ? ` — ${state.lastHit.effects.join(", ")}` : ""}`);
+    if (!abilities.canDrive) notes.push("MOBILITY DISABLED");
     if (camp && !notes.length) notes.push("fully stocked");
     const crew = Object.entries(state.crew).map(([r, s]) => `${r.slice(0, 3).toUpperCase()} ${s}`).join(" · ");
     status.textContent = [

@@ -12,6 +12,12 @@
         font: 14px monospace; text-shadow: 0 0 4px #000;
       }
       #hud a { color: #9cf; }
+      #hitbox-toggle {
+        margin-top: 8px; padding: 6px 9px; border: 1px solid #9cf;
+        border-radius: 3px; background: #101820cc; color: #fff;
+        font: inherit; cursor: pointer;
+      }
+      #hitbox-toggle[aria-pressed="true"] { background: #24523dcc; }
       #status { position: fixed; bottom: 12px; left: 12px; color: #fff; font: 14px monospace; white-space: pre; text-shadow: 0 0 4px #000; }
     </style>
   </head>
@@ -19,6 +25,7 @@
     <div id="hud">
       WASD drive · mouse aims · I engine · <span id="engine"></span> ·
     <a href="/paint.html">Paint shop</a>
+      <br><button id="hitbox-toggle" type="button" aria-pressed="false">Show tank collision shape</button>
     </div>
     <div id="status"></div>
     <script type="module" src="/src/main.js"></script>

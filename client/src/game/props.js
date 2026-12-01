@@ -1,5 +1,39 @@
 import * as THREE from "three";
-import { HULL_CIRCLES, HULL_RADIUS } from "./hull.js";
+import { HULL_HALF_WIDTH, HULL_HALF_LENGTH, HULL_CENTER_OFFSET } from "./hull.js";
+
+// Circle against the tank's oriented rectangular footprint. Returns the push
+// needed to separate the hull, or null when the two shapes do not overlap.
+function circleHullPush(pos, heading, x, z, radius) {
+  const fx = Math.sin(heading), fz = Math.cos(heading);
+  const rx = Math.cos(heading), rz = -Math.sin(heading);
+  const hx = pos.x + fx * HULL_CENTER_OFFSET;
+  const hz = pos.z + fz * HULL_CENTER_OFFSET;
+  const dx = x - hx, dz = z - hz;
+  const lx = dx * rx + dz * rz;
+  const lz = dx * fx + dz * fz;
+  const qx = THREE.MathUtils.clamp(lx, -HULL_HALF_WIDTH, HULL_HALF_WIDTH);
+  const qz = THREE.MathUtils.clamp(lz, -HULL_HALF_LENGTH, HULL_HALF_LENGTH);
+  const wx = hx + rx * qx + fx * qz;
+  const wz = hz + rz * qx + fz * qz;
+  let px = wx - x, pz = wz - z;
+  const dist = Math.hypot(px, pz);
+
+  if (dist > 0) {
+    if (dist >= radius) return null;
+    const scale = (radius - dist) / dist;
+    return { x: px * scale, z: pz * scale };
+  }
+
+  // Circle center is inside the rectangle: move the tank across the nearest face.
+  const toX = HULL_HALF_WIDTH - Math.abs(lx);
+  const toZ = HULL_HALF_LENGTH - Math.abs(lz);
+  if (toX < toZ) {
+    const sign = lx < 0 ? 1 : -1;
+    return { x: rx * sign * (toX + radius), z: rz * sign * (toX + radius) };
+  }
+  const sign = lz < 0 ? 1 : -1;
+  return { x: fx * sign * (toZ + radius), z: fz * sign * (toZ + radius) };
+}
 import { box, gable } from "./buildings.js";
 
 const lambert = (color) => new THREE.MeshLambertMaterial({ color });
@@ -170,8 +204,6 @@ export class PropField {
 
   // Call every frame. Pushes `pos` out of solid props and collapses crushable ones.
   update(pos, heading, dt) {
-    const fx = Math.sin(heading);
-    const fz = Math.cos(heading);
     let pushed = false;
     const crushed = [];
 
@@ -187,31 +219,18 @@ export class PropField {
       if (Math.abs(it.x - pos.x) > 14 || Math.abs(it.z - pos.z) > 14) continue; // too far to matter
 
       if (it.def.crush) {
-        const reach = (HULL_RADIUS + it.def.radius) ** 2;
-        for (const off of HULL_CIRCLES) {
-          const dx = pos.x + fx * off - it.x;
-          const dz = pos.z + fz * off - it.z;
-          if (dx * dx + dz * dz < reach) {
-            it.crushed = true;
-            it.obj.rotation.z += (Math.random() - 0.5) * 0.5; // collapses at a slight angle
-            crushed.push({ type: it.type, x: it.x, z: it.z });
-            break;
-          }
+        if (circleHullPush(pos, heading, it.x, it.z, it.def.radius)) {
+          it.crushed = true;
+          it.obj.rotation.z += (Math.random() - 0.5) * 0.5; // collapses at a slight angle
+          crushed.push({ type: it.type, x: it.x, z: it.z });
         }
       } else {
         for (const c of it.circles) {
-          for (const off of HULL_CIRCLES) {
-            let dx = pos.x + fx * off - c.x;
-            let dz = pos.z + fz * off - c.z;
-            const min = HULL_RADIUS + c.r;
-            const dist = Math.hypot(dx, dz);
-            if (dist >= min) continue;
-            if (dist === 0) { dx = 1; dz = 0; }
-            const n = dist || 1;
-            pos.x += (dx / n) * (min - dist);
-            pos.z += (dz / n) * (min - dist);
-            pushed = true;
-          }
+          const push = circleHullPush(pos, heading, c.x, c.z, c.r);
+          if (!push) continue;
+          pos.x += push.x;
+          pos.z += push.z;
+          pushed = true;
         }
       }
     }

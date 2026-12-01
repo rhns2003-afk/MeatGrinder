@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { TILES, OUTSIDE, BUILDING_TILES } from "../shared/tiles.js";
-import { HULL_CIRCLES, HULL_RADIUS } from "./hull.js";
+import { HULL_HALF_WIDTH, HULL_HALF_LENGTH, HULL_CENTER_OFFSET } from "./hull.js";
 import { buildHut, buildHouse, buildChurch, buildBridgeTile, buildBridgeDebris } from "./buildings.js";
 import { PropField, PROP_DEFS, campLayout } from "./props.js";
 
@@ -57,56 +57,43 @@ export function setTile(m, col, row, ch) {
 // Pushes `pos` (a Vector3) out of any solid tile. Returns true if it had to push.
 export function collide(m, pos, heading) {
   const ts = m.tileSize;
-  const fx = Math.sin(heading);
-  const fz = Math.cos(heading);
+  const fx = Math.sin(heading), fz = Math.cos(heading);
+  const rx = Math.cos(heading), rz = -Math.sin(heading);
   let pushed = false;
 
-  for (let pass = 0; pass < 2; pass++) { // a second pass settles corners
-    for (const off of HULL_CIRCLES) {
-      let cx = pos.x + fx * off;
-      let cz = pos.z + fz * off;
-      const c0 = Math.floor((cx - HULL_RADIUS) / ts);
-      const c1 = Math.floor((cx + HULL_RADIUS) / ts);
-      const r0 = Math.floor((cz - HULL_RADIUS) / ts);
-      const r1 = Math.floor((cz + HULL_RADIUS) / ts);
+  for (let pass = 0; pass < 3; pass++) {
+    let cx = pos.x + fx * HULL_CENTER_OFFSET;
+    let cz = pos.z + fz * HULL_CENTER_OFFSET;
+    const extentX = Math.abs(rx) * HULL_HALF_WIDTH + Math.abs(fx) * HULL_HALF_LENGTH;
+    const extentZ = Math.abs(rz) * HULL_HALF_WIDTH + Math.abs(fz) * HULL_HALF_LENGTH;
+    const c0 = Math.floor((cx - extentX) / ts), c1 = Math.floor((cx + extentX) / ts);
+    const r0 = Math.floor((cz - extentZ) / ts), r1 = Math.floor((cz + extentZ) / ts);
 
-      for (let rr = r0; rr <= r1; rr++) {
-        for (let cc = c0; cc <= c1; cc++) {
-          if (!tileAtCell(m, cc, rr).solid) continue;
-          const minX = cc * ts, maxX = minX + ts;
-          const minZ = rr * ts, maxZ = minZ + ts;
-
-          // nearest point on the tile square to the circle centre
-          const nx = THREE.MathUtils.clamp(cx, minX, maxX);
-          const nz = THREE.MathUtils.clamp(cz, minZ, maxZ);
-          let dx = cx - nx;
-          let dz = cz - nz;
-          let dist = Math.hypot(dx, dz);
-          let push;
-
-          if (dist === 0) {
-            // centre is inside the tile: leave through the nearest face
-            const l = cx - minX, r = maxX - cx, t = cz - minZ, b = maxZ - cz;
-            const least = Math.min(l, r, t, b);
-            if (least === l) { dx = -1; dz = 0; }
-            else if (least === r) { dx = 1; dz = 0; }
-            else if (least === t) { dx = 0; dz = -1; }
-            else { dx = 0; dz = 1; }
-            dist = 1;
-            push = least + HULL_RADIUS;
-          } else if (dist < HULL_RADIUS) {
-            push = HULL_RADIUS - dist;
-          } else continue;
-
-          const ox = (dx / dist) * push;
-          const oz = (dz / dist) * push;
-          pos.x += ox;
-          pos.z += oz;
-          cx += ox;
-          cz += oz;
-          pushed = true;
-        }
+    for (let rr = r0; rr <= r1; rr++) for (let cc = c0; cc <= c1; cc++) {
+      if (!tileAtCell(m, cc, rr).solid) continue;
+      const tx = (cc + 0.5) * ts, tz = (rr + 0.5) * ts;
+      const dx = cx - tx, dz = cz - tz;
+      const axes = [
+        [1, 0, Math.abs(dx), ts / 2 + Math.abs(rx) * HULL_HALF_WIDTH + Math.abs(fx) * HULL_HALF_LENGTH],
+        [0, 1, Math.abs(dz), ts / 2 + Math.abs(rz) * HULL_HALF_WIDTH + Math.abs(fz) * HULL_HALF_LENGTH],
+        [rx, rz, Math.abs(dx * rx + dz * rz), HULL_HALF_WIDTH + (ts / 2) * (Math.abs(rx) + Math.abs(rz))],
+        [fx, fz, Math.abs(dx * fx + dz * fz), HULL_HALF_LENGTH + (ts / 2) * (Math.abs(fx) + Math.abs(fz))],
+      ];
+      let best = null, depth = Infinity;
+      for (const [ax, az, distance, reach] of axes) {
+        const overlap = reach - distance;
+        if (overlap <= 0) { best = null; depth = Infinity; break; }
+        if (overlap < depth) { best = [ax, az, dx * ax + dz * az]; depth = overlap; }
       }
+      if (!best) continue;
+      const direction = best[2] < 0 ? -1 : 1;
+      const moveX = best[0] * depth * direction;
+      const moveZ = best[1] * depth * direction;
+      pos.x += moveX;
+      pos.z += moveZ;
+      cx += moveX;
+      cz += moveZ;
+      pushed = true;
     }
   }
   return pushed;

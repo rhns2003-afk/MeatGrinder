@@ -1,5 +1,7 @@
 // Everything about the tank that is "used up": fuel, ammo and crew.
-export const CREW_ROLES = ["commander", "gunner", "loader", "driver", "radio"]; // a Tiger had five
+import { createCombatState, CREW_ROLES, improvePart, repairTarget } from "./damage.js";
+
+export { CREW_ROLES };
 export const LIMITS = { fuel: 540, ammo: 92 };
 
 const FUEL_RATE = 30;   // litres per second while refuelling
@@ -8,10 +10,13 @@ const CREW_TIME = 2.5;  // seconds to replace one crew member
 
 export function createTankState() {
   return {
+    ...createCombatState(),
+    // Approximate armour values in mm; tune these for your chosen tank.
+    armor: { front: 100, side: 80, rear: 80, top: 25 },
     fuel: LIMITS.fuel,
     ammo: LIMITS.ammo,
-    crew: Object.fromEntries(CREW_ROLES.map((r) => [r, "ok"])), // ok | wounded | out
     crewTimer: 0,
+    partRepairTimer: 0,
   };
 }
 
@@ -45,6 +50,18 @@ export function serviceTick(state, dt, engineOff) {
     }
   } else {
     state.crewTimer = 0;
+  }
+
+  const target = repairTarget(state);
+  if (target) {
+    doing.push(`REPAIRING ${target.toUpperCase()}`);
+    state.partRepairTimer += dt;
+    if (state.partRepairTimer >= CREW_TIME * 2) {
+      improvePart(state, target);
+      state.partRepairTimer = 0;
+    }
+  } else {
+    state.partRepairTimer = 0;
   }
   return doing;
 }
