@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MeatGrinder</title>
     <style>
-      html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #000; cursor: none; }
       canvas { display: block; }
       #hud {
         position: fixed; top: 12px; left: 12px; color: #fff;
@@ -23,7 +23,7 @@
   </head>
   <body>
     <div id="hud">
-      WASD drive · mouse aims · I engine · <span id="engine"></span> ·
+      WASD drive · hold RMB to aim · I engine · <span id="engine"></span> ·
     <a href="/paint.html">Paint shop</a>
       <br><button id="hitbox-toggle" type="button" aria-pressed="false">Show tank collision shape</button>
     </div>

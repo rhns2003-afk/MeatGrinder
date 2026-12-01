@@ -101,6 +101,7 @@ scene.add(sun);
 // ---------- Isometric camera ----------
 const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
 const CAM_OFFSET = new THREE.Vector3(25, 25, 25); // (1,1,1) direction = classic isometric
+scene.add(camera); // also renders the camera-attached pixel cursor marks
 
 function resize() {
   const dpr = window.devicePixelRatio || 1;
@@ -164,6 +165,9 @@ async function main() {
   // use its localStorage draft without overriding the public game model.
   const tank = buildTiger(skins, loadModel({ useLocal: false }));
   scene.add(tank.root);
+  const muzzle = new THREE.Object3D();
+  muzzle.position.set(0, 0, 4.9);
+  tank.gun.add(muzzle);
   // Visualize the same rectangular footprint used by world collision checks.
   const hitbox = new THREE.Group();
   const hitboxMaterial = new THREE.LineBasicMaterial({
@@ -206,6 +210,56 @@ async function main() {
   let engineOn = true;
   let startTimer = 0; // seconds left while the engine is starting
   const STARTUP_TIME = 1.2;
+  let aiming = false;
+  const muzzleWorld = new THREE.Vector3();
+  const shellDirection = new THREE.Vector3();
+  const predictedImpact = new THREE.Vector3();
+  let hasPredictedImpact = false;
+  let aimingBracketScale = TIGER_TUNING.aimingBracketMovingScale;
+
+  function makePixelMark(pattern, color) {
+    const group = new THREE.Group();
+    const cell = TEXEL * 1.5;
+    const geometry = new THREE.PlaneGeometry(cell, cell);
+    const material = new THREE.MeshBasicMaterial({ color, depthTest: false, depthWrite: false, toneMapped: false });
+    const height = pattern.length;
+    const width = Math.max(...pattern.map((row) => row.length));
+    pattern.forEach((row, y) => {
+      [...row].forEach((pixel, x) => {
+        if (pixel !== "#") return;
+        const square = new THREE.Mesh(geometry, material);
+        square.position.set((x - (width - 1) / 2) * cell, ((height - 1) / 2 - y) * cell, 0);
+        group.add(square);
+      });
+    });
+    group.position.z = -2;
+    camera.add(group);
+    return group;
+  }
+
+  const normalCursor = makePixelMark(["..#..", "..#..", "#####", "..#..", "..#.."], 0xffffff);
+  const targetBrackets = makePixelMark([
+    "##           ##", "#             #", "#             #", "#             #",
+    "#             #", "#             #", "#             #", "#             #", "##           ##",
+  ], 0xff554a);
+  const impactCursor = makePixelMark(["..#..", "..#..", "#####", "..#..", "..#.."], 0xffdc62);
+  targetBrackets.visible = false;
+  impactCursor.visible = false;
+
+  window.addEventListener("mousedown", (e) => {
+    if (e.button !== 2) return;
+    e.preventDefault();
+    mouse.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+    aiming = true;
+  });
+  window.addEventListener("mouseup", (e) => {
+    if (e.button !== 2) return;
+    aiming = false;
+  });
+  window.addEventListener("blur", () => {
+    aiming = false;
+  });
+  window.addEventListener("contextmenu", (e) => e.preventDefault());
 
   const unlockAudio = () => {
     engineAudio.unlock();
@@ -317,9 +371,10 @@ async function main() {
     for (const w of wheels) {
       w.mesh.rotateZ((w.side * sideSpeed(w.side) * dt) / WHEEL_RADIUS);
     }
-    // Turret follows the mouse (hand-cranked and slow when the engine is off)
+    // The turret follows the target cursor only while right mouse is held.
     raycaster.setFromCamera(mouse, camera);
-    if (raycaster.ray.intersectPlane(groundPlane, aimPoint)) {
+    if (aiming && raycaster.ray.intersectPlane(groundPlane, aimPoint)) {
+      hasPredictedImpact = false;
       const wanted = Math.atan2(
         aimPoint.x - tank.root.position.x,
         aimPoint.z - tank.root.position.z
@@ -328,6 +383,37 @@ async function main() {
       const engineTurretMultiplier = running ? 1 : TIGER_TUNING.turretTurnRateEngineOffMultiplier;
       const step = TIGER_TUNING.turretTurnRate * abilities.turretMul * engineTurretMultiplier * dt;
       tank.turret.rotation.y += THREE.MathUtils.clamp(diff, -step, step);
+
+      // Set barrel elevation so the predicted ballistic arc reaches the ground target.
+      tank.root.updateMatrixWorld(true);
+      muzzle.getWorldPosition(muzzleWorld);
+      const range = Math.hypot(aimPoint.x - muzzleWorld.x, aimPoint.z - muzzleWorld.z);
+      const muzzleSpeed = TIGER_TUNING.aimingShellMuzzleSpeed;
+      const gravity = TIGER_TUNING.aimingGravity;
+      const height = aimPoint.y - muzzleWorld.y;
+      const speedSquared = muzzleSpeed * muzzleSpeed;
+      const discriminant = speedSquared * speedSquared - gravity * (gravity * range * range + 2 * height * speedSquared);
+      if (discriminant >= 0) {
+        const tangent = range > 0.01 ? (speedSquared - Math.sqrt(discriminant)) / (gravity * range) : 0;
+        const targetElevation = THREE.MathUtils.clamp(
+          Math.atan(tangent), TIGER_TUNING.aimingGunMinElevation, TIGER_TUNING.aimingGunMaxElevation
+        );
+        const currentElevation = -tank.gun.rotation.x;
+        const elevationStep = TIGER_TUNING.aimingGunElevationRate * dt;
+        const elevation = currentElevation + THREE.MathUtils.clamp(targetElevation - currentElevation, -elevationStep, elevationStep);
+        tank.gun.rotation.x = -elevation;
+      }
+
+      tank.root.updateMatrixWorld(true);
+      muzzle.getWorldPosition(muzzleWorld);
+      tank.gun.getWorldDirection(shellDirection);
+      const verticalSpeed = shellDirection.y * muzzleSpeed;
+      const flightTime = (verticalSpeed + Math.sqrt(verticalSpeed * verticalSpeed + 2 * gravity * muzzleWorld.y)) / gravity;
+      predictedImpact.copy(muzzleWorld).addScaledVector(shellDirection, muzzleSpeed * flightTime);
+      predictedImpact.y = 0;
+      hasPredictedImpact = true;
+    } else {
+      hasPredictedImpact = false;
     }
 
     // ---------- Exhaust smoke ----------
@@ -409,6 +495,31 @@ async function main() {
     const sx = Math.round(cx / TEXEL) * TEXEL;
     const sy = Math.round(cy / TEXEL) * TEXEL;
     camera.position.addScaledVector(camRight, sx - cx).addScaledVector(camUp, sy - cy);
+    camera.updateMatrixWorld();
+
+    const cursorX = mouse.x * (camera.right - camera.left) / 2;
+    const cursorY = mouse.y * (camera.top - camera.bottom) / 2;
+    normalCursor.visible = !aiming;
+    targetBrackets.visible = aiming;
+    impactCursor.visible = aiming && hasPredictedImpact;
+    normalCursor.position.set(cursorX, cursorY, -2);
+    targetBrackets.position.set(cursorX, cursorY, -2);
+    const currentSpeed = Math.abs(speed);
+    const wantedBracketScale = currentSpeed <= TIGER_TUNING.aimingStationarySpeedThreshold
+      ? TIGER_TUNING.aimingBracketStillScale
+      : currentSpeed <= TIGER_TUNING.aimingSlowSpeedThreshold
+        ? TIGER_TUNING.aimingBracketSlowScale
+        : TIGER_TUNING.aimingBracketMovingScale;
+    aimingBracketScale = THREE.MathUtils.damp(
+      aimingBracketScale, wantedBracketScale, TIGER_TUNING.aimingBracketScaleResponse, dt
+    );
+    targetBrackets.scale.setScalar(aimingBracketScale);
+    if (hasPredictedImpact) {
+      const projectedImpact = predictedImpact.clone().project(camera);
+      const impactX = THREE.MathUtils.clamp(projectedImpact.x, -1, 1) * (camera.right - camera.left) / 2;
+      const impactY = THREE.MathUtils.clamp(projectedImpact.y, -1, 1) * (camera.top - camera.bottom) / 2;
+      impactCursor.position.set(impactX, impactY, -2);
+    }
 
     // Put the leftover fraction back as a tiny shift of the whole image
     quad.position.set((((sx - cx) / TEXEL) * 2) / W, (((sy - cy) / TEXEL) * 2) / H, 0);

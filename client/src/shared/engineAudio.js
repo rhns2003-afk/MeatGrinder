@@ -27,7 +27,7 @@ export class EngineAudio {
 
     const context = new AudioContextClass();
     const master = context.createGain();
-    master.gain.value = ENGINE_AUDIO_TUNING.masterVolume;
+    master.gain.value = 0;
     master.connect(context.destination);
 
     const filter = context.createBiquadFilter();
@@ -77,8 +77,11 @@ export class EngineAudio {
     if (!this.context || !this.nodes) return;
 
     const now = this.context.currentTime;
-    const { lowGain, harmonicGain, noiseGain } = this.nodes;
+    const { master, lowGain, harmonicGain, noiseGain } = this.nodes;
     const idle = on ? ENGINE_AUDIO_TUNING.idleVolume : 0;
+    master.gain.cancelScheduledValues(now);
+    master.gain.setValueAtTime(master.gain.value, now);
+    master.gain.setTargetAtTime(on ? ENGINE_AUDIO_TUNING.masterVolume : 0, now, on ? 0.12 : 0.035);
     lowGain.gain.setTargetAtTime(idle, now, 0.18);
     harmonicGain.gain.setTargetAtTime(idle * 0.48, now, 0.18);
     noiseGain.gain.setTargetAtTime(on ? 0.012 : 0, now, 0.2);
