@@ -23,6 +23,8 @@ export const TIGER_TUNING = Object.freeze({
   aimingSpreadMoving: 0.045, // radians
   targetFocusBuildSeconds: 4.0, // seconds to reach full focus on one target
   targetFocusDecaySeconds: 0.8, // seconds to lose focus after aim leaves the target
+  targetFocusAlignmentToleranceDegrees: 1.5,
+  targetFocusBracketResponse: 5.0,
   targetFocusTrackAimThreshold: 0.45,
   targetFocusPrecisionAimThreshold: 0.8,
   targetFocusTrackAimChance: 0.65,

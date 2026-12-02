@@ -469,6 +469,7 @@ async function main() {
   let aimingBracketScale = TIGER_TUNING.aimingBracketMovingScale;
   let focusTarget = null;
   let focusProgress = 0;
+  let displayedFocusProgress = 0;
   let focusAimStage = 0;
   let focusAimComponent = null;
 
@@ -579,6 +580,27 @@ async function main() {
     }
     const t = THREE.MathUtils.clamp((currentSpeed - slow) / Math.max(TIGER_TUNING.forwardTopSpeed - slow, 0.001), 0, 1);
     return THREE.MathUtils.lerp(TIGER_TUNING.aimingSpreadSlow, TIGER_TUNING.aimingSpreadMoving, t);
+  }
+
+  function isBarrelAlignedWithAimPoint() {
+    tank.root.updateMatrixWorld(true);
+    muzzle.getWorldPosition(muzzleWorld);
+    const wantedYaw = Math.atan2(aimPoint.x - tank.root.position.x, aimPoint.z - tank.root.position.z);
+    const yawError = angleDiff(heading + tank.turret.rotation.y, wantedYaw);
+    const range = Math.hypot(aimPoint.x - muzzleWorld.x, aimPoint.z - muzzleWorld.z);
+    const muzzleSpeed = runtimeShells[selectedShellCategory].muzzleVelocity;
+    const gravity = runtimeShells[selectedShellCategory].gravity;
+    const height = aimPoint.y - muzzleWorld.y;
+    const speedSquared = muzzleSpeed * muzzleSpeed;
+    const discriminant = speedSquared * speedSquared - gravity * (gravity * range * range + 2 * height * speedSquared);
+    if (discriminant < 0) return false;
+    const tangent = range > 0.01 ? (speedSquared - Math.sqrt(discriminant)) / (gravity * range) : 0;
+    const wantedElevation = THREE.MathUtils.clamp(
+      Math.atan(tangent), TIGER_TUNING.aimingGunMinElevation, TIGER_TUNING.aimingGunMaxElevation,
+    );
+    const elevationError = -tank.gun.rotation.x - wantedElevation;
+    const tolerance = THREE.MathUtils.degToRad(TIGER_TUNING.targetFocusAlignmentToleranceDegrees);
+    return Math.abs(yawError) <= tolerance && Math.abs(elevationError) <= tolerance;
   }
 
   function fireSelectedShell() {
@@ -773,7 +795,6 @@ async function main() {
         focusAimComponent = null;
       }
       focusTarget = cursorTarget;
-      focusProgress = Math.min(1, focusProgress + dt / Math.max(TIGER_TUNING.targetFocusBuildSeconds, 0.01));
     } else if (focusProgress > 0) {
       focusProgress = Math.max(0, focusProgress - dt / Math.max(TIGER_TUNING.targetFocusDecaySeconds, 0.01));
       if (focusProgress === 0) focusTarget = null;
@@ -821,8 +842,9 @@ async function main() {
       wantedHullMGYaw = THREE.MathUtils.clamp(hullMGOffset, -HULL_MG_FREEPLAY, HULL_MG_FREEPLAY);
     }
     hullMachineGun.assembly.rotation.y = THREE.MathUtils.damp(hullMachineGun.assembly.rotation.y, wantedHullMGYaw, 8, dt);
+    let barrelAligned = false;
     if (aiming && hasCursorGroundPoint) {
-      if (focusTarget && focusProgress > 0) {
+      if (focusTarget) {
         const localX = focusAimComponent?.zone === "track" ? focusAimComponent.side * 1.48 : 0;
         const localY = focusAimComponent?.zone === "track" ? 0.45 : focusAimComponent?.zone === "gun" ? 1.83 : 1.25;
         const localZ = focusAimComponent?.zone === "track" ? 1.35 : focusAimComponent?.zone === "gun" ? 3.3 : (focusTarget.hitCenterOffsetZ ?? -0.6);
@@ -834,6 +856,16 @@ async function main() {
           focusTarget.position.z - localX * targetSin + localZ * targetCos,
         );
       }
+      barrelAligned = isBarrelAlignedWithAimPoint();
+      if (cursorTarget && barrelAligned) {
+        focusProgress = Math.min(1, focusProgress + dt / Math.max(TIGER_TUNING.targetFocusBuildSeconds, 0.01));
+      }
+      displayedFocusProgress = THREE.MathUtils.damp(
+        displayedFocusProgress,
+        cursorTarget && barrelAligned ? focusProgress : 0,
+        TIGER_TUNING.targetFocusBracketResponse,
+        dt,
+      );
       hasPredictedImpact = false;
       const wanted = Math.atan2(
         aimPoint.x - tank.root.position.x,
@@ -874,6 +906,9 @@ async function main() {
       hasPredictedImpact = true;
     } else {
       hasPredictedImpact = false;
+      displayedFocusProgress = THREE.MathUtils.damp(
+        displayedFocusProgress, 0, TIGER_TUNING.targetFocusBracketResponse, dt,
+      );
     }
 
     const barrelRecoilAcceleration =
@@ -981,6 +1016,7 @@ async function main() {
       repairStatus,
       `SHELL ${selectedShellCategory}  PEN ${runtimeShells[selectedShellCategory].penetration}  ${Math.floor(state.ammoByType[selectedShellCategory])}/${PLAYER_AMMO_CAPACITY[selectedShellCategory]}  [1 APHE  2 HE  3 APCR]${reloadRemaining > 0 ? `  RELOAD ${reloadRemaining.toFixed(1)}s` : ""}`,
       focusTarget ? `AIM ${focusTarget.name}  FOCUS ${Math.round(focusProgress * 100)}%${selectedShellCategory === "APHE" ? `  APHE POST-PEN ${THREE.MathUtils.lerp(TIGER_TUNING.apheFocusDamageMinimum, TIGER_TUNING.apheFocusDamageMaximum, focusProgress).toFixed(1)}` : selectedShellCategory === "APCR" ? `  APCR POST-PEN ${THREE.MathUtils.lerp(TIGER_TUNING.apcrFocusDamageMinimum, TIGER_TUNING.apcrFocusDamageMaximum, focusProgress).toFixed(1)}` : ""}` : "",
+      cursorTarget ? (barrelAligned ? "BARREL ON TARGET" : "ALIGNING BARREL") : "",
       `CREW ${crew}`,
       "TEST TARGETS  (hitboxes toggle above)",
       ...targetReadout,
@@ -1055,7 +1091,7 @@ async function main() {
       const focusBracketPadding = THREE.MathUtils.lerp(
         TIGER_TUNING.targetFocusBracketLargeScale,
         TIGER_TUNING.targetFocusBracketSmallScale,
-        focusProgress,
+        displayedFocusProgress,
       );
       const markCell = TEXEL * 1.5;
       const bracketWidth = (maxX - minX) * (camera.right - camera.left) * 0.5;
