@@ -129,6 +129,7 @@ function geometryFor(part, skins) {
 export function buildTiger(skins, model = loadModel()) {
   const root = new THREE.Group();
   const body = new THREE.Group(); // movable tank visuals, separate from the collision root
+  body.name = "tank-body";
   root.add(body);
   const textures = {};
   const disposables = [];
@@ -142,9 +143,11 @@ export function buildTiger(skins, model = loadModel()) {
   for (const name of Object.keys(skins)) textures[name] = makeTexture(skins[name]);
 
   const turret = new THREE.Group();
+  turret.name = "tank-turret";
   turret.position.y = 1.55;
   body.add(turret);
   const gun = new THREE.Group(); // pivot for the gun (elevation comes later)
+  gun.name = "tank-gun";
   gun.position.y = 0.5;
   turret.add(gun);
   const gunRecoil = new THREE.Group(); // meshes slide back while the gun pivot keeps its aim

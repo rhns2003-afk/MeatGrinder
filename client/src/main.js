@@ -4,13 +4,19 @@ import { loadSkins } from "./shared/skins.js";
 import { SmokeSystem } from "./shared/smoke.js";
 import { initModel, loadModel } from "./shared/modelData.js";
 import { loadMission, buildWorld, collide, tileAt } from "./game/mission.js";
-import { createTankState, stepFuel, serviceTick, debugDamage, LIMITS } from "./game/tankState.js";
+import { createTankState, stepFuel, serviceTick, repairTick, debugDamage, LIMITS } from "./game/tankState.js";
 import { capabilities, createCombatUnit, resolveHit } from "./game/damage.js";
 import { HULL_HALF_WIDTH, HULL_HALF_LENGTH, HULL_CENTER_OFFSET } from "./game/hull.js";
 import { TIGER_TUNING } from "./game/tankTuning.js";
 import { EngineAudio } from "./shared/engineAudio.js";
 import { ProjectileSystem } from "./game/projectiles.js";
-import { PLAYER_AMMO_CAPACITY, PLAYER_SHELLS, SHELL_CATEGORY_ORDER } from "./game/shells.js";
+import { MACHINE_GUN_SHELL, PLAYER_AMMO_CAPACITY, PLAYER_SHELLS, SHELL_CATEGORY_ORDER } from "./game/shells.js";
+import { bindVehicleManager } from "./game/vehicleManager.js";
+
+const runtimeShells = Object.fromEntries(Object.entries(PLAYER_SHELLS).map(([id, shell]) => [id, { ...shell }]));
+const runtimeMachineGunShell = { ...MACHINE_GUN_SHELL };
+const runtimeShellManager = { ...runtimeShells, MG: runtimeMachineGunShell };
+const HULL_MG_FREEPLAY = THREE.MathUtils.degToRad(4);
 
 // ---------- Low-res rendering ----------
 const LOW_H = 270;     // internal render height in pixels
@@ -167,11 +173,26 @@ async function main() {
   // use its localStorage draft without overriding the public game model.
   const tank = buildTiger(skins, loadModel({ useLocal: false }));
   scene.add(tank.root);
+  const addMachineGunModel = (parent, position) => {
+    const assembly = new THREE.Group();
+    assembly.position.copy(position);
+    const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 0.95), new THREE.MeshLambertMaterial({ color: 0x242824 }));
+    barrel.position.z = 0.44;
+    assembly.add(barrel);
+    const muzzle = new THREE.Object3D();
+    muzzle.position.z = 0.92;
+    assembly.add(muzzle);
+    parent.add(assembly);
+    return { assembly, muzzle };
+  };
+  const coaxMachineGun = addMachineGunModel(tank.gun, new THREE.Vector3(-0.34, -0.13, 0.42));
+  const hullMachineGun = addMachineGunModel(tank.body, new THREE.Vector3(0, 0.72, 1.65));
   const muzzle = new THREE.Object3D();
   muzzle.position.set(0, 0, 4.9);
   tank.gunRecoil.add(muzzle);
   // Visualize the same rectangular footprint used by world collision checks.
   const hitbox = new THREE.Group();
+  hitbox.name = "player-hitbox-debug";
   const hitboxMaterial = new THREE.LineBasicMaterial({
     color: 0x39ff88, side: THREE.DoubleSide, transparent: true, opacity: 0.9,
     depthWrite: false,
@@ -189,7 +210,7 @@ async function main() {
     hitbox.visible = !hitbox.visible;
     for (const target of testTargets) target.debugHitbox.visible = hitbox.visible;
     hitboxToggle.setAttribute("aria-pressed", String(hitbox.visible));
-    hitboxToggle.textContent = hitbox.visible ? "Hide hitboxes" : "Show hitboxes";
+    hitboxToggle.textContent = hitbox.visible ? "Hide vehicle hitboxes" : "Show vehicle hitboxes";
   });
   const spawn = mission.playerSpawns[0];
   tank.root.position.set(spawn.x, 0, spawn.z);
@@ -199,8 +220,73 @@ async function main() {
   const wheels = (tank.tagged.wheel ?? []).map((m) => ({ mesh: m, side: sideOf(m) }));
 
   const smoke = new SmokeSystem(scene, 160);
-  const projectileSystem = new ProjectileSystem(scene, world.group, ({ position, shell }) => {
+  const hitReportPanel = document.getElementById("shell-hit-report");
+  const hitReportText = document.getElementById("shell-hit-report-text");
+  let hitReportTimer = 0;
+  const wrecks = [];
+  function createWreckVisual(unit) {
+    if (unit.kind !== "vehicle" || (!unit.hasTracks && !unit.hasGun) || unit.wreckRoot) return;
+    const wreck = tank.root.clone(true);
+    wreck.visible = true;
+    wreck.position.set(unit.position.x, unit.position.y ?? 0, unit.position.z);
+    wreck.rotation.set(0, unit.heading ?? 0, 0.035);
+    wreck.getObjectByName("tank-body")?.position.set(0, 0, 0);
+    const turret = wreck.getObjectByName("tank-turret");
+    if (turret) turret.rotation.y += 0.22;
+    const gun = wreck.getObjectByName("tank-gun");
+    if (gun) gun.rotation.x += 0.12;
+    wreck.traverse((object) => {
+      if (object.name === "player-hitbox-debug") object.visible = false;
+      if (!object.isMesh) return;
+      const charMaterial = (material) => {
+        const copy = material.clone();
+        if (copy.color) copy.color.lerp(new THREE.Color(0x241e18), 0.58);
+        if (copy.emissive) {
+          copy.emissive.setHex(0x32190c);
+          copy.emissiveIntensity = 0.35;
+        }
+        return copy;
+      };
+      object.material = Array.isArray(object.material)
+        ? object.material.map(charMaterial)
+        : charMaterial(object.material);
+      object.castShadow = false;
+    });
+    scene.add(wreck);
+    unit.wreckRoot = wreck;
+    unit.visualRoot && (unit.visualRoot.visible = false);
+    wrecks.push({ root: wreck, smokeTimer: 0 });
+  }
+  const projectileSystem = new ProjectileSystem(scene, world.group, ({ position, shell, hitResults }) => {
     engineAudio.playShellImpact(shell);
+    for (const { target, result } of hitResults) {
+      if (!result.destroyed) continue;
+      createWreckVisual(target);
+      if (target === state) tank.root.visible = false;
+    }
+    const report = [`Shell: ${shell.name ?? shell.category} | penetration ${shell.penetration}`];
+    if (!hitResults.length) {
+      report.push("Target: terrain / no vehicle hit", "Armor: none", "Damage: none");
+    } else {
+      for (const { target, result } of hitResults) {
+        report.push(`${target.name ?? target.id ?? target.kind}: ${result.result.toUpperCase().replaceAll("-", " ")}`);
+        if (result.zone === "infantry") report.push("Armor: none (infantry)");
+        else if (result.zone === "track" || result.zone === "gun") report.push(`Armor: bypassed (exposed ${result.zone === "gun" ? "barrel" : "track"})`);
+        else if (result.armor !== undefined) {
+          const area = [result.zone, result.face].filter(Boolean).join(" ");
+          report.push(`${area} armor ${Number(result.armor).toFixed(1)}`);
+        }
+        if (result.pen !== undefined && result.pen !== shell.penetration) report.push(`Impact penetration ${Number(result.pen).toFixed(1)}`);
+        if (result.effects?.length) report.push(`Damage: ${result.effects.join(", ")}`);
+        else report.push("Damage: none");
+        if (target.kind === "infantry") report.push(`Infantry HP remaining: ${Math.floor(target.health)}/5`);
+        else report.push(`Vehicle HP: ${Math.floor(target.health)}/${target.maxHealth}`);
+        if (result.destroyed) report.push("Target destroyed");
+      }
+    }
+    hitReportText.textContent = report.join("\n");
+    hitReportPanel.hidden = false;
+    hitReportTimer = 7;
     const count = shell.category === "HE" ? 24 : shell.category === "APHE" ? 7 : 0;
     for (let i = 0; i < count; i++) {
       smoke.emit(position, {
@@ -239,6 +325,9 @@ async function main() {
       id, position, heading, openTop,
       armor: openTop ? { front: 4, side: 3, rear: 2, top: 1 } : undefined,
       turretArmor: openTop ? { front: 2, side: 2, rear: 2, top: 0 } : undefined,
+      crewRoles: openTop ? ["driver", "gunner", "loader", "commander"] : ["driver", "radio", "gunner", "loader", "commander"],
+      crewRoleOptions: openTop ? ["driver", "gunner", "loader", "commander"] : ["driver", "radio", "gunner", "loader", "commander"],
+      vehicleClass: openTop ? "openTop" : "armored",
     });
     target.name = name;
     const root = new THREE.Group();
@@ -279,7 +368,7 @@ async function main() {
     const position = makeTargetPosition(forward, right);
     const target = createCombatUnit({
       id: `test-infantry-${index}`, kind: "infantry", position,
-      hitRadius: 0.4, hitHeight: 1.8, hitHalfWidth: 0.3, hitHalfLength: 0.3,
+      hitHeight: 1.8, hitHalfWidth: 0.3, hitHalfLength: 0.3,
       hitCenterOffsetZ: 0, health: 5,
     });
     target.name = `Infantry ${index}`;
@@ -305,6 +394,39 @@ async function main() {
   };
   addTankTarget({ id: "test-armored-tank", name: "Armored test tank", forward: 17, right: -2.5 });
   addTankTarget({ id: "test-open-top", name: "Open-top test vehicle", forward: 25, right: 3.5, openTop: true });
+  const truckPosition = makeTargetPosition(20, 0);
+  const truckTarget = createCombatUnit({
+    id: "test-truck", position: truckPosition, heading: (spawn.heading ?? 0) + Math.PI,
+    armor: { front: 0.8, side: 0.6, rear: 0.5, top: 0.3 },
+    turretArmor: { front: 0.8, side: 0.6, rear: 0.5, top: 0.3 },
+    hitHeight: 2.2, hitHalfWidth: 1.15, hitHalfLength: 2.1, hitCenterOffsetZ: -0.1,
+    crewRoles: ["driver", "radio"], crewRoleOptions: ["driver", "radio"],
+    vehicleClass: "truck",
+  });
+  truckTarget.name = "Unarmored test truck";
+  const truckRoot = new THREE.Group();
+  truckRoot.position.copy(truckPosition);
+  truckRoot.rotation.y = truckTarget.heading;
+  const truckMaterial = new THREE.MeshLambertMaterial({ color: 0x796b50 });
+  const truckBed = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.8, 4.2), truckMaterial);
+  truckBed.position.set(0, 0.75, -0.1);
+  truckRoot.add(truckBed);
+  const truckCab = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.2, 1.35), new THREE.MeshLambertMaterial({ color: 0x95825d }));
+  truckCab.position.set(0, 1.35, 1.05);
+  truckRoot.add(truckCab);
+  for (const side of [-1, 1]) {
+    for (const z of [-1.5, 1.3]) {
+      const wheel = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.6, 0.62), new THREE.MeshLambertMaterial({ color: 0x242624 }));
+      wheel.position.set(side * 1.16, 0.36, z);
+      truckRoot.add(wheel);
+    }
+  }
+  truckTarget.visualRoot = truckRoot;
+  truckTarget.debugHitbox = makeDebugHitbox(truckTarget, 0xffad52);
+  truckRoot.add(truckTarget.debugHitbox);
+  scene.add(truckRoot);
+  projectileSystem.addTarget(truckTarget);
+  testTargets.push(truckTarget);
   addInfantryTarget(1, 13, 5.2);
   addInfantryTarget(2, 15, 6.6);
   addInfantryTarget(3, 17, 8);
@@ -313,7 +435,20 @@ async function main() {
   let heading = spawn.heading ?? 0;
   let speed = 0;
   const state = createTankState();
+  state.id = "player-tiger";
+  state.name = "Tiger H1";
+  state.kind = "vehicle";
+  state.position = tank.root.position;
+  state.heading = heading;
+  projectileSystem.addTarget(state);
   const engineAudio = new EngineAudio();
+  bindVehicleManager({
+    vehicles: [
+      { id: "player", label: "Tiger H1 (player)", unit: state },
+      ...testTargets.filter((target) => target.kind === "vehicle").map((target) => ({ id: target.id, label: target.name, unit: target })),
+    ],
+    shells: runtimeShellManager,
+  });
   const status = document.getElementById("status");
   let complete = false;
 
@@ -324,6 +459,7 @@ async function main() {
   let aiming = false;
   let selectedShellCategory = "APHE";
   let reloadRemaining = 0;
+  const machineGunTimers = { coax: 0, hull: 0 };
   let barrelRecoil = 0, barrelRecoilVelocity = 0;
   let hullRecoil = 0, hullRecoilVelocity = 0;
   const muzzleWorld = new THREE.Vector3();
@@ -331,6 +467,10 @@ async function main() {
   const predictedImpact = new THREE.Vector3();
   let hasPredictedImpact = false;
   let aimingBracketScale = TIGER_TUNING.aimingBracketMovingScale;
+  let focusTarget = null;
+  let focusProgress = 0;
+  let focusAimStage = 0;
+  let focusAimComponent = null;
 
   function makePixelMark(pattern, color) {
     const group = new THREE.Group();
@@ -357,8 +497,13 @@ async function main() {
     "##           ##", "#             #", "#             #", "#             #",
     "#             #", "#             #", "#             #", "#             #", "##           ##",
   ], 0xff554a);
+  const focusBrackets = makePixelMark([
+    "#########", "#       #", "#       #", "#       #", "#       #",
+    "#       #", "#       #", "#       #", "#########",
+  ], 0xff554a);
   const impactCursor = makePixelMark(["..#..", "..#..", "#####", "..#..", "..#.."], 0xffdc62);
   targetBrackets.visible = false;
+  focusBrackets.visible = false;
   impactCursor.visible = false;
 
   window.addEventListener("mousedown", (e) => {
@@ -403,7 +548,7 @@ async function main() {
     if (e.code === "KeyK") {
       // Temporary combat hook: press K to simulate a frontal hit while combat is built.
       debugDamage(state);
-      const result = resolveHit(state, { zone: "hull", face: "front", cosInc: 1, pen: 120 });
+      const result = resolveHit(state, { zone: "hull", face: "front", pen: 120 });
       state.lastHit = result;
     }
     if (e.code === "KeyB") {                   // TEST: blow up the nearest bridge
@@ -421,6 +566,7 @@ async function main() {
   const camRight = new THREE.Vector3();
   const camUp = new THREE.Vector3();
   const camFwd = new THREE.Vector3();
+  const hullMGStatus = document.getElementById("hull-mg-status");
   const clock = new THREE.Clock();
 
   function spreadForSpeed(currentSpeed) {
@@ -439,17 +585,57 @@ async function main() {
     const abilities = capabilities(state);
     if (!aiming || !abilities.canFire || reloadRemaining > 0) return;
     if (state.ammoByType[selectedShellCategory] < 1) return;
+    const baseShell = runtimeShells[selectedShellCategory];
+    let focusedShell = selectedShellCategory === "APHE"
+      ? {
+        ...baseShell,
+        postPenDamage: THREE.MathUtils.lerp(
+          TIGER_TUNING.apheFocusDamageMinimum,
+          TIGER_TUNING.apheFocusDamageMaximum,
+          focusProgress,
+        ),
+      }
+      : selectedShellCategory === "APCR"
+        ? {
+          ...baseShell,
+          postPenDamage: THREE.MathUtils.lerp(
+            TIGER_TUNING.apcrFocusDamageMinimum,
+            TIGER_TUNING.apcrFocusDamageMaximum,
+            focusProgress,
+          ),
+        }
+        : baseShell;
+    if (focusAimComponent?.zone === "track") {
+      focusedShell = {
+        ...focusedShell,
+        trackDamageChance: THREE.MathUtils.lerp(
+          baseShell.trackDamageChance ?? 0.65,
+          TIGER_TUNING.targetFocusTrackDamageChance,
+          focusProgress,
+        ),
+      };
+    } else if (focusAimComponent?.zone === "gun") {
+      focusedShell = {
+        ...focusedShell,
+        barrelDamageChance: THREE.MathUtils.lerp(
+          baseShell.barrelDamageChance ?? 0.08,
+          TIGER_TUNING.targetFocusBarrelDamageChance,
+          focusProgress,
+        ),
+      };
+    }
+    const focusSpreadMultiplier = THREE.MathUtils.lerp(1, TIGER_TUNING.targetFocusSpreadMultiplier, focusProgress);
     tank.root.updateMatrixWorld(true);
     muzzle.getWorldPosition(muzzleWorld);
     tank.gun.getWorldDirection(shellDirection);
     projectileSystem.fire({
       origin: muzzleWorld,
       direction: shellDirection,
-      shell: PLAYER_SHELLS[selectedShellCategory],
+      shell: focusedShell,
       shooter: state,
-      spreadRadians: spreadForSpeed(Math.abs(speed)) * abilities.spreadMul,
+      spreadRadians: spreadForSpeed(Math.abs(speed)) * abilities.spreadMul * focusSpreadMultiplier,
     });
-    engineAudio.playShellShot(PLAYER_SHELLS[selectedShellCategory]);
+    engineAudio.playShellShot(baseShell);
     barrelRecoilVelocity += TIGER_TUNING.barrelRecoilImpulse;
     hullRecoilVelocity += TIGER_TUNING.hullRecoilImpulse;
     state.ammoByType[selectedShellCategory] -= 1;
@@ -457,9 +643,26 @@ async function main() {
     reloadRemaining = TIGER_TUNING.baseReloadSeconds * abilities.reloadMul;
   }
 
+  function fireMachineGun(kind, mount, rate, spread) {
+    if (machineGunTimers[kind] > 0) return;
+    tank.root.updateMatrixWorld(true);
+    mount.muzzle.getWorldPosition(muzzleWorld);
+    mount.muzzle.getWorldDirection(shellDirection);
+    projectileSystem.fire({
+      origin: muzzleWorld, direction: shellDirection,
+      shell: runtimeMachineGunShell, shooter: state, spreadRadians: spread,
+    });
+    engineAudio.playMachineGunShot();
+    machineGunTimers[kind] = 1 / rate;
+  }
+
   function frame() {
     const dt = Math.min(clock.getDelta(), 0.05);
     reloadRemaining = Math.max(0, reloadRemaining - dt);
+    hitReportTimer = Math.max(0, hitReportTimer - dt);
+    if (hitReportTimer === 0) hitReportPanel.hidden = true;
+    machineGunTimers.coax = Math.max(0, machineGunTimers.coax - dt);
+    machineGunTimers.hull = Math.max(0, machineGunTimers.hull - dt);
     const abilities = capabilities(state);
 
     if (engineOn && startTimer > 0) startTimer = Math.max(0, startTimer - dt);
@@ -514,6 +717,7 @@ async function main() {
       }
     }
     tank.root.rotation.y = heading;
+    state.heading = heading;
     // Each track moves at its own speed: steering slows one side and speeds up the other
     const omega = steer * TIGER_TUNING.hullTurnRate * abilities.turnMul;
     const sideSpeed = (side) => speed - side * omega * TRACK_GAUGE;
@@ -529,7 +733,107 @@ async function main() {
     }
     // The turret follows the target cursor only while right mouse is held.
     raycaster.setFromCamera(mouse, camera);
-    if (aiming && raycaster.ray.intersectPlane(groundPlane, aimPoint)) {
+    const hasCursorGroundPoint = raycaster.ray.intersectPlane(groundPlane, aimPoint);
+    let cursorTarget = null;
+    if (aiming && hasCursorGroundPoint) {
+      for (const target of testTargets) {
+        if (target.destroyed) continue;
+        const halfWidth = target.hitHalfWidth ?? 1.35;
+        const halfLength = target.hitHalfLength ?? 2.8;
+        const centerZ = target.hitCenterOffsetZ ?? -0.6;
+        const hitHeight = target.hitHeight ?? 2.4;
+        const c = Math.cos(target.heading ?? 0);
+        const s = Math.sin(target.heading ?? 0);
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const localX of [-halfWidth, halfWidth]) {
+          for (const localZ of [centerZ - halfLength, centerZ + halfLength]) {
+            for (const y of [0, hitHeight]) {
+              const corner = new THREE.Vector3(
+                target.position.x + localX * c + localZ * s,
+                target.position.y + y,
+                target.position.z - localX * s + localZ * c,
+              ).project(camera);
+              minX = Math.min(minX, corner.x);
+              maxX = Math.max(maxX, corner.x);
+              minY = Math.min(minY, corner.y);
+              maxY = Math.max(maxY, corner.y);
+            }
+          }
+        }
+        if (mouse.x >= minX && mouse.x <= maxX && mouse.y >= minY && mouse.y <= maxY) {
+          cursorTarget = target;
+          break;
+        }
+      }
+    }
+    if (cursorTarget) {
+      if (focusTarget !== cursorTarget) {
+        focusProgress = 0;
+        focusAimStage = 0;
+        focusAimComponent = null;
+      }
+      focusTarget = cursorTarget;
+      focusProgress = Math.min(1, focusProgress + dt / Math.max(TIGER_TUNING.targetFocusBuildSeconds, 0.01));
+    } else if (focusProgress > 0) {
+      focusProgress = Math.max(0, focusProgress - dt / Math.max(TIGER_TUNING.targetFocusDecaySeconds, 0.01));
+      if (focusProgress === 0) focusTarget = null;
+    } else {
+      focusTarget = null;
+      focusAimStage = 0;
+      focusAimComponent = null;
+    }
+    if (focusTarget && selectedShellCategory !== "HE" && focusProgress > 0) {
+      const dx = tank.root.position.x - focusTarget.position.x;
+      const dz = tank.root.position.z - focusTarget.position.z;
+      const localX = dx * Math.cos(focusTarget.heading ?? 0) - dz * Math.sin(focusTarget.heading ?? 0);
+      const localZ = dx * Math.sin(focusTarget.heading ?? 0) + dz * Math.cos(focusTarget.heading ?? 0);
+      const face = Math.abs(localX) > Math.abs(localZ) ? "side" : localZ >= 0 ? "front" : "rear";
+      const armor = focusTarget.armor?.[face] ?? Infinity;
+      const cannotPenetrate = runtimeShells[selectedShellCategory].penetration < armor;
+      if (!cannotPenetrate) {
+        // Keep the aim point in the hull so penetrating shots can reach crew
+        // and hull modules such as the ammo rack.
+        focusAimStage = 0;
+        focusAimComponent = null;
+      } else if (focusProgress >= TIGER_TUNING.targetFocusPrecisionAimThreshold && focusAimStage < 2) {
+        focusAimStage = 2;
+        focusAimComponent = focusTarget.hasGun && Math.random() < TIGER_TUNING.targetFocusBarrelAimChance
+          ? { zone: "gun" }
+          : focusTarget.hasTracks
+            ? { zone: "track", side: Math.random() < 0.5 ? -1 : 1 }
+            : null;
+      } else if (focusProgress >= TIGER_TUNING.targetFocusTrackAimThreshold && focusAimStage < 1) {
+        focusAimStage = 1;
+        focusAimComponent = focusTarget.hasTracks && Math.random() < TIGER_TUNING.targetFocusTrackAimChance
+          ? { zone: "track", side: Math.random() < 0.5 ? -1 : 1 }
+          : null;
+      }
+    } else if (selectedShellCategory === "HE") {
+      focusAimStage = 0;
+      focusAimComponent = null;
+    }
+    let hullMachineGunInArc = false;
+    let wantedHullMGYaw = 0;
+    if (hasCursorGroundPoint) {
+      const cursorBearing = Math.atan2(aimPoint.x - tank.root.position.x, aimPoint.z - tank.root.position.z);
+      const hullMGOffset = angleDiff(heading, cursorBearing);
+      hullMachineGunInArc = Math.abs(hullMGOffset) <= HULL_MG_FREEPLAY;
+      wantedHullMGYaw = THREE.MathUtils.clamp(hullMGOffset, -HULL_MG_FREEPLAY, HULL_MG_FREEPLAY);
+    }
+    hullMachineGun.assembly.rotation.y = THREE.MathUtils.damp(hullMachineGun.assembly.rotation.y, wantedHullMGYaw, 8, dt);
+    if (aiming && hasCursorGroundPoint) {
+      if (focusTarget && focusProgress > 0) {
+        const localX = focusAimComponent?.zone === "track" ? focusAimComponent.side * 1.48 : 0;
+        const localY = focusAimComponent?.zone === "track" ? 0.45 : focusAimComponent?.zone === "gun" ? 1.83 : 1.25;
+        const localZ = focusAimComponent?.zone === "track" ? 1.35 : focusAimComponent?.zone === "gun" ? 3.3 : (focusTarget.hitCenterOffsetZ ?? -0.6);
+        const targetCos = Math.cos(focusTarget.heading ?? 0);
+        const targetSin = Math.sin(focusTarget.heading ?? 0);
+        aimPoint.set(
+          focusTarget.position.x + localX * targetCos + localZ * targetSin,
+          focusTarget.position.y + localY,
+          focusTarget.position.z - localX * targetSin + localZ * targetCos,
+        );
+      }
       hasPredictedImpact = false;
       const wanted = Math.atan2(
         aimPoint.x - tank.root.position.x,
@@ -544,8 +848,8 @@ async function main() {
       tank.root.updateMatrixWorld(true);
       muzzle.getWorldPosition(muzzleWorld);
       const range = Math.hypot(aimPoint.x - muzzleWorld.x, aimPoint.z - muzzleWorld.z);
-      const muzzleSpeed = PLAYER_SHELLS[selectedShellCategory].muzzleVelocity;
-      const gravity = PLAYER_SHELLS[selectedShellCategory].gravity;
+      const muzzleSpeed = runtimeShells[selectedShellCategory].muzzleVelocity;
+      const gravity = runtimeShells[selectedShellCategory].gravity;
       const height = aimPoint.y - muzzleWorld.y;
       const speedSquared = muzzleSpeed * muzzleSpeed;
       const discriminant = speedSquared * speedSquared - gravity * (gravity * range * range + 2 * height * speedSquared);
@@ -616,8 +920,24 @@ async function main() {
         });
       }
     });
+    if (keys.Space) {
+      fireMachineGun("coax", coaxMachineGun, 8, 0.004);
+      if (hullMachineGunInArc) fireMachineGun("hull", hullMachineGun, 7, 0.009);
+    }
+    hullMGStatus.textContent = hullMachineGunInArc ? "HULL MG: IN ARC" : "HULL MG: OUT OF ARC";
     projectileSystem.update(dt);
     for (const target of testTargets) target.visualRoot.visible = !target.destroyed;
+    for (const wreckRecord of wrecks) {
+      wreckRecord.smokeTimer += dt;
+      if (wreckRecord.smokeTimer < 0.22) continue;
+      wreckRecord.smokeTimer = 0;
+      wreckRecord.root.updateMatrixWorld(true);
+      const smokeOrigin = new THREE.Vector3(0, 1.5, -0.4).applyMatrix4(wreckRecord.root.matrixWorld);
+      smoke.emit(smokeOrigin, {
+        vel: new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.65 + Math.random() * 0.4, (Math.random() - 0.5) * 0.5),
+        size0: 0.2, size1: 1.6, life: 2.2, alpha: 0.45, shade: 0.18,
+      });
+    }
     smoke.update(dt);
 
     engineLabel.textContent =
@@ -627,6 +947,7 @@ async function main() {
     const camp = mission.camps.find((c) => c.supply && Math.hypot(c.x - tp.x, c.z - tp.z) < c.radius);
     const stopped = Math.abs(speed) < 0.6;
     const doing = camp && stopped ? serviceTick(state, dt, !engineOn) : [];
+    const repairStatus = repairTick(state, dt, Math.abs(speed) < 0.12);
 
     // ---------- Objective ----------
     let objective = "";
@@ -647,16 +968,19 @@ async function main() {
     if (state.lastHit) notes.push(`LAST HIT: ${state.lastHit.result.toUpperCase()}${state.lastHit.effects.length ? ` — ${state.lastHit.effects.join(", ")}` : ""}`);
     if (!abilities.canDrive) notes.push("MOBILITY DISABLED");
     if (camp && !notes.length) notes.push("fully stocked");
-    const crew = Object.entries(state.crew).map(([r, s]) => `${r.slice(0, 3).toUpperCase()} ${s} ${Math.floor(state.crewHp[r])}/5HP`).join(" · ");
+    const crew = state.activeCrewRoles.map((r) => `${r.slice(0, 3).toUpperCase()} ${state.crew[r]} ${Math.floor(state.crewHp[r])}/5HP`).join(" · ");
     const targetReadout = testTargets.map((target) => {
       if (target.kind === "infantry") return `${target.name}: ${Math.floor(target.health)}/5 HP${target.destroyed ? " OUT" : ""}`;
-      const crewReadout = Object.entries(target.crewHp).map(([role, hp]) => `${role.slice(0, 3).toUpperCase()}${Math.floor(hp)}`).join(" ");
-      return `${target.name}: ${crewReadout}${target.lastHit ? `  ${target.lastHit.result.toUpperCase()}` : ""}${target.destroyed ? " DESTROYED" : ""}`;
+      const casualties = target.activeCrewRoles.filter((role) => target.crew[role] === "out").length;
+      return `${target.name}: ${Math.floor(target.health)}/${target.maxHealth} HP · CREW ${target.activeCrewRoles.length - casualties}/${target.activeCrewRoles.length}${target.lastHit ? ` · ${target.lastHit.result.toUpperCase()}` : ""}${target.destroyed ? " DESTROYED" : ""}`;
     });
     status.textContent = [
       objective,
       `FUEL ${Math.round(state.fuel)}/${LIMITS.fuel} L   AMMO ${Math.floor(state.ammo)}/${LIMITS.ammo}` + (state.fuel <= 0 ? "   OUT OF FUEL" : ""),
-      `SHELL ${selectedShellCategory}  PEN ${PLAYER_SHELLS[selectedShellCategory].penetration}  ${Math.floor(state.ammoByType[selectedShellCategory])}/${PLAYER_AMMO_CAPACITY[selectedShellCategory]}  [1 APHE  2 HE  3 APCR]${reloadRemaining > 0 ? `  RELOAD ${reloadRemaining.toFixed(1)}s` : ""}`,
+      `VEHICLE HP ${Math.floor(state.health)}/${state.maxHealth}`,
+      repairStatus,
+      `SHELL ${selectedShellCategory}  PEN ${runtimeShells[selectedShellCategory].penetration}  ${Math.floor(state.ammoByType[selectedShellCategory])}/${PLAYER_AMMO_CAPACITY[selectedShellCategory]}  [1 APHE  2 HE  3 APCR]${reloadRemaining > 0 ? `  RELOAD ${reloadRemaining.toFixed(1)}s` : ""}`,
+      focusTarget ? `AIM ${focusTarget.name}  FOCUS ${Math.round(focusProgress * 100)}%${selectedShellCategory === "APHE" ? `  APHE POST-PEN ${THREE.MathUtils.lerp(TIGER_TUNING.apheFocusDamageMinimum, TIGER_TUNING.apheFocusDamageMaximum, focusProgress).toFixed(1)}` : selectedShellCategory === "APCR" ? `  APCR POST-PEN ${THREE.MathUtils.lerp(TIGER_TUNING.apcrFocusDamageMinimum, TIGER_TUNING.apcrFocusDamageMaximum, focusProgress).toFixed(1)}` : ""}` : "",
       `CREW ${crew}`,
       "TEST TARGETS  (hitboxes toggle above)",
       ...targetReadout,
@@ -681,7 +1005,11 @@ async function main() {
     const cursorY = mouse.y * (camera.top - camera.bottom) / 2;
     normalCursor.visible = !aiming;
     targetBrackets.visible = aiming;
-    impactCursor.visible = aiming && hasPredictedImpact;
+    focusBrackets.visible = aiming && Boolean(cursorTarget);
+    const focusedVehicle = cursorTarget
+      ? cursorTarget.kind === "vehicle"
+      : focusTarget?.kind === "vehicle" && focusProgress > 0;
+    impactCursor.visible = aiming && hasPredictedImpact && !focusedVehicle;
     normalCursor.position.set(cursorX, cursorY, -2);
     targetBrackets.position.set(cursorX, cursorY, -2);
     const currentSpeed = Math.abs(speed);
@@ -694,6 +1022,52 @@ async function main() {
       aimingBracketScale, wantedBracketScale, TIGER_TUNING.aimingBracketScaleResponse, dt
     );
     targetBrackets.scale.setScalar(aimingBracketScale);
+    if (cursorTarget) {
+      const halfWidth = cursorTarget.hitHalfWidth ?? 1.35;
+      const halfLength = cursorTarget.hitHalfLength ?? 2.8;
+      const centerZ = cursorTarget.hitCenterOffsetZ ?? -0.6;
+      const hitHeight = cursorTarget.hitHeight ?? 2.4;
+      const headingCos = Math.cos(cursorTarget.heading ?? 0);
+      const headingSin = Math.sin(cursorTarget.heading ?? 0);
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const localX of [-halfWidth, halfWidth]) {
+        for (const localZ of [centerZ - halfLength, centerZ + halfLength]) {
+          for (const y of [0, hitHeight]) {
+            const corner = new THREE.Vector3(
+              cursorTarget.position.x + localX * headingCos + localZ * headingSin,
+              cursorTarget.position.y + y,
+              cursorTarget.position.z - localX * headingSin + localZ * headingCos,
+            ).project(camera);
+            minX = Math.min(minX, corner.x);
+            maxX = Math.max(maxX, corner.x);
+            minY = Math.min(minY, corner.y);
+            maxY = Math.max(maxY, corner.y);
+          }
+        }
+      }
+      const bracketCenterX = (minX + maxX) * 0.5;
+      const bracketCenterY = (minY + maxY) * 0.5;
+      focusBrackets.position.set(
+        THREE.MathUtils.clamp(bracketCenterX, -1, 1) * (camera.right - camera.left) / 2,
+        THREE.MathUtils.clamp(bracketCenterY, -1, 1) * (camera.top - camera.bottom) / 2,
+        -2,
+      );
+      const focusBracketPadding = THREE.MathUtils.lerp(
+        TIGER_TUNING.targetFocusBracketLargeScale,
+        TIGER_TUNING.targetFocusBracketSmallScale,
+        focusProgress,
+      );
+      const markCell = TEXEL * 1.5;
+      const bracketWidth = (maxX - minX) * (camera.right - camera.left) * 0.5;
+      const bracketHeight = (maxY - minY) * (camera.top - camera.bottom) * 0.5;
+      const squareSize = Math.max(bracketWidth, bracketHeight)
+        * focusBracketPadding * TIGER_TUNING.targetFocusBracketSizeMultiplier;
+      focusBrackets.scale.set(
+        squareSize / (9 * markCell),
+        squareSize / (9 * markCell),
+        1,
+      );
+    }
     if (hasPredictedImpact) {
       const projectedImpact = predictedImpact.clone().project(camera);
       const impactX = THREE.MathUtils.clamp(projectedImpact.x, -1, 1) * (camera.right - camera.left) / 2;

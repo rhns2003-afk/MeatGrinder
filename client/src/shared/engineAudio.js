@@ -120,9 +120,19 @@ export class EngineAudio {
     this.playTransient(sound);
   }
 
+  playMachineGunShot() {
+    if (!this.context || !this.nodes) return;
+    this.playTransient({
+      frequencyStart: 520, frequencyEnd: 170, duration: 0.075,
+      toneVolume: 0.12, noiseVolume: 0.2, noiseFrequency: 2100, wave: "square",
+    });
+  }
+
   playShellImpact(shell) {
     if (!this.context || !this.nodes) return;
-    const sound = shell.category === "HE"
+    const sound = shell.category === "MG"
+      ? { frequencyStart: 820, frequencyEnd: 360, duration: 0.09, toneVolume: 0.12, noiseVolume: 0.18, noiseFrequency: 2600, wave: "square" }
+      : shell.category === "HE"
       ? { frequencyStart: 72, frequencyEnd: 24, duration: 0.58, toneVolume: 0.42, noiseVolume: 0.5, noiseFrequency: 520, wave: "sawtooth" }
       : shell.category === "APHE"
         ? { frequencyStart: 112, frequencyEnd: 38, duration: 0.38, toneVolume: 0.34, noiseVolume: 0.32, noiseFrequency: 760, wave: "triangle" }

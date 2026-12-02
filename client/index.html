@@ -18,6 +18,35 @@
         font: inherit; cursor: pointer;
       }
       #hitbox-toggle[aria-pressed="true"] { background: #24523dcc; }
+      #vehicle-manager-toggle, #vehicle-manager button {
+        margin-top: 8px; padding: 6px 9px; border: 1px solid #9cf;
+        border-radius: 3px; background: #101820ee; color: #fff;
+        font: inherit; cursor: pointer;
+      }
+      #vehicle-manager {
+        position: fixed; bottom: 12px; right: 12px; width: 300px; max-height: calc(100vh - 24px);
+        overflow: auto; padding: 10px; box-sizing: border-box; color: #fff;
+        background: #101820ee; border: 1px solid #9cf; font: 12px monospace;
+        text-shadow: 0 0 3px #000; cursor: auto;
+      }
+      #vehicle-manager[hidden] { display: none; }
+      #vehicle-manager h2 { margin: 0 0 8px; font: bold 14px monospace; }
+      #vehicle-manager label { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 5px 0; }
+      #vehicle-manager input, #vehicle-manager select {
+        width: 96px; box-sizing: border-box; color: #fff; background: #17252e;
+        border: 1px solid #78909c; font: inherit; cursor: auto;
+      }
+      #vehicle-manager select { width: 150px; }
+      #vehicle-manager .armor-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 8px; }
+      #vehicle-manager .manager-section { border-top: 1px solid #78909c; margin-top: 8px; padding-top: 7px; }
+      #shell-hit-report {
+        position: fixed; top: 12px; right: 12px; z-index: 5; width: min(340px, calc(100vw - 24px));
+        padding: 9px 11px; box-sizing: border-box; color: #fff; background: #101820eF;
+        border: 1px solid #ffbd68; font: 12px/1.45 monospace; text-shadow: 0 0 3px #000;
+      }
+      #shell-hit-report[hidden] { display: none; }
+      #shell-hit-report strong { color: #ffd18d; }
+      #shell-hit-report pre { margin: 5px 0 0; white-space: pre-wrap; font: inherit; }
       #status { position: fixed; bottom: 12px; left: 12px; color: #fff; font: 14px monospace; white-space: pre; text-shadow: 0 0 4px #000; }
     </style>
   </head>
@@ -25,8 +54,47 @@
     <div id="hud">
       WASD drive · hold RMB aim · LMB fire while aiming · 1/2/3 shells · I engine · <span id="engine"></span> ·
     <a href="/paint.html">Paint shop</a>
-      <br><button id="hitbox-toggle" type="button" aria-pressed="false">Show hitboxes</button>
+      <br><span>Hold Space to fire machine guns · Hull MG arc ±4°: <strong id="hull-mg-status">OUT OF ARC</strong></span>
+      <br><button id="hitbox-toggle" type="button" aria-pressed="false">Show vehicle hitboxes</button>
+      <button id="vehicle-manager-toggle" type="button" aria-expanded="false">Vehicle manager</button>
     </div>
+    <section id="vehicle-manager" hidden aria-label="Vehicle and shell manager">
+      <h2>VEHICLE MANAGER</h2>
+      <label>Vehicle <select data-vehicle-select></select></label>
+      <div class="manager-section"><strong>CREW</strong>
+        <label>Crew count <select data-crew-count>
+          <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
+        </select></label>
+        <div data-crew-roster></div>
+      </div>
+      <label class="manager-section">Maximum vehicle HP <input type="number" min="1" step="1" data-vehicle-health></label>
+      <div class="manager-section"><strong>HULL ARMOR</strong><div class="armor-grid">
+        <label>Front <input type="number" min="0" step="0.1" data-armor-zone="armor.front"></label>
+        <label>Side <input type="number" min="0" step="0.1" data-armor-zone="armor.side"></label>
+        <label>Rear <input type="number" min="0" step="0.1" data-armor-zone="armor.rear"></label>
+        <label>Top <input type="number" min="0" step="0.1" data-armor-zone="armor.top"></label>
+      </div></div>
+      <div class="manager-section"><strong>TURRET ARMOR</strong><div class="armor-grid">
+        <label>Front <input type="number" min="0" step="0.1" data-armor-zone="turretArmor.front"></label>
+        <label>Side <input type="number" min="0" step="0.1" data-armor-zone="turretArmor.side"></label>
+        <label>Rear <input type="number" min="0" step="0.1" data-armor-zone="turretArmor.rear"></label>
+        <label>Top <input type="number" min="0" step="0.1" data-armor-zone="turretArmor.top"></label>
+      </div></div>
+      <div class="manager-section"><strong>SHELL TUNING</strong>
+        <label>Shell <select data-shell-select>
+          <option value="APHE">APHE</option><option value="HE">HE</option><option value="APCR">APCR</option><option value="MG">Machine gun</option>
+        </select></label>
+        <label>Penetration <input type="number" min="0" step="0.1" data-shell-value="penetration"></label>
+        <label>Direct damage <input type="number" min="0" step="0.1" data-shell-value="directDamage"></label>
+        <label>Post-pen damage <input type="number" min="0" step="0.1" data-shell-value="postPenDamage"></label>
+        <label>Blast damage <input type="number" min="0" step="0.1" data-shell-value="blastDamage"></label>
+        <label>Blast radius <input type="number" min="0" step="0.1" data-shell-value="blastRadius"></label>
+      </div>
+    </section>
+    <aside id="shell-hit-report" hidden aria-live="polite">
+      <strong>SHELL IMPACT</strong>
+      <pre id="shell-hit-report-text"></pre>
+    </aside>
     <div id="status"></div>
     <script type="module" src="/src/main.js"></script>
   </body>

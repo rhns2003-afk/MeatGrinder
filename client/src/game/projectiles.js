@@ -4,34 +4,71 @@ import { resolveBlastHit, resolveHit } from "./damage.js";
 const SHELL_GEO = new THREE.SphereGeometry(0.12, 6, 4);
 const EXPLOSION_GEO = new THREE.SphereGeometry(1, 8, 6);
 
-function segmentTargetHit(start, end, target) {
+function segmentTargetBoxHit(start, end, target, box) {
   const segment = end.clone().sub(start);
   const length = segment.length();
   if (length === 0) return null;
   const inverseHeading = -(target.heading ?? 0);
   const origin = start.clone().sub(target.position).applyAxisAngle(new THREE.Vector3(0, 1, 0), inverseHeading);
   const direction = segment.clone().multiplyScalar(1 / length).applyAxisAngle(new THREE.Vector3(0, 1, 0), inverseHeading);
-  const box = new THREE.Box3(
-    new THREE.Vector3(-(target.hitHalfWidth ?? 1.35), 0, (target.hitCenterOffsetZ ?? -0.6) - (target.hitHalfLength ?? 2.8)),
-    new THREE.Vector3(target.hitHalfWidth ?? 1.35, target.hitHeight ?? 2.4, (target.hitCenterOffsetZ ?? -0.6) + (target.hitHalfLength ?? 2.8)),
-  );
   const localPoint = new THREE.Ray(origin, direction).intersectBox(box, new THREE.Vector3());
   if (!localPoint) return null;
   const distance = localPoint.distanceTo(origin);
   return distance <= length ? { t: distance / length, point: start.clone().addScaledVector(segment, distance / length) } : null;
 }
 
-function directHit(target, shell, direction, point) {
+function segmentTargetHit(start, end, target) {
+  const box = new THREE.Box3(
+    new THREE.Vector3(-(target.hitHalfWidth ?? 1.35), 0, (target.hitCenterOffsetZ ?? -0.6) - (target.hitHalfLength ?? 2.8)),
+    new THREE.Vector3(target.hitHalfWidth ?? 1.35, target.hitHeight ?? 2.4, (target.hitCenterOffsetZ ?? -0.6) + (target.hitHalfLength ?? 2.8)),
+  );
+  return segmentTargetBoxHit(start, end, target, box);
+}
+
+function segmentVehicleComponentHit(start, end, target) {
+  const components = [];
+  if (target.hasTracks) {
+    for (const [side, x] of [["left", 1.48], ["right", -1.48]]) {
+      components.push({
+        zone: "track", side,
+        box: new THREE.Box3(new THREE.Vector3(x - 0.24, 0.05, -3.35), new THREE.Vector3(x + 0.24, 0.85, 2.15)),
+      });
+    }
+  }
+  if (target.hasGun) {
+    components.push({
+      zone: "gun",
+      box: new THREE.Box3(new THREE.Vector3(-0.15, 1.68, 0.3), new THREE.Vector3(0.15, 1.98, 3.7)),
+    });
+  }
+  let nearest = null;
+  for (const component of components) {
+    const hit = segmentTargetBoxHit(start, end, target, component.box);
+    if (hit && (!nearest || hit.t < nearest.hit.t)) nearest = { ...component, hit };
+  }
+  return nearest;
+}
+
+function directHit(target, shell, direction, point, component = null) {
   if (target.kind === "infantry") {
+    const before = target.health;
     target.health = Math.max(0, target.health - shell.directDamage);
     if (target.health === 0) target.destroyed = true;
-    return { result: "direct", effects: [`INFANTRY HIT ${Math.round(shell.directDamage)}`], destroyed: target.destroyed };
+    return { result: "direct", effects: [`INFANTRY -${Math.round(before - target.health)} HP`], destroyed: target.destroyed, pen: shell.penetration, armor: 0, eff: 0, zone: "infantry" };
+  }
+
+  if (component) {
+    const componentChance = component.zone === "track" ? (shell.trackDamageChance ?? 0.65) : (shell.barrelDamageChance ?? 0.08);
+    return resolveHit(target, {
+      zone: component.zone, side: component.side, pen: shell.penetration,
+      componentDamageChance: componentChance,
+    });
   }
 
   // HE detonates on contact; treat a direct hit as the centre of its blast so
   // open-top targets use the same roof penetration and crew splash rules.
   if (shell.category === "HE") {
-    return resolveBlastHit(target, shell, 0, point);
+    return resolveBlastHit(target, shell, 0);
   }
 
   const dx = point.x - target.position.x;
@@ -40,37 +77,20 @@ function directHit(target, shell, direction, point) {
   const forwardX = Math.sin(target.heading), forwardZ = Math.cos(target.heading);
   const localX = dx * rightX + dz * rightZ;
   const localY = point.y - target.position.y;
-  const localZ = dx * forwardX + dz * forwardZ;
-  const localDirX = direction.x * rightX + direction.z * rightZ;
   const localDirZ = direction.x * forwardX + direction.z * forwardZ;
 
   let zone = "hull";
-  let face = Math.abs(localDirX) > Math.abs(localDirZ) ? "side" : localDirZ < 0 ? "front" : "rear";
-  let cosInc = Math.abs(Math.abs(localDirX) > Math.abs(localDirZ) ? localDirX : localDirZ);
+  let face = Math.abs(direction.x * rightX + direction.z * rightZ) > Math.abs(localDirZ)
+    ? "side" : localDirZ < 0 ? "front" : "rear";
   let side = localX >= 0 ? "left" : "right";
-  if (localY < 0.9 && Math.abs(localX) > target.hitRadius * 0.38) zone = "track";
-  else {
-    if (localY > 1.55) zone = "turret";
-    if (direction.y < -0.72) { face = "top"; cosInc = -direction.y; }
-  }
+  if (localY > 1.55) zone = "turret";
+  if (shell.category === "HE" && direction.y < -0.72) face = "top";
 
   const result = resolveHit(target, {
-    zone, face, side, cosInc, pen: shell.penetration, postPenDamage: shell.postPenDamage,
-    damageMode: shell.damageMode,
-    crewDamageFalloffStart: shell.crewDamageFalloffStart,
-    crewDamageFalloffPerMeter: shell.crewDamageFalloffPerMeter,
-    crewLineRadius: shell.crewLineRadius,
+    zone, face, side, pen: shell.penetration, postPenDamage: shell.postPenDamage,
     ammoDetonationChance: shell.ammoDetonationChance,
-    localPoint: {
-      x: THREE.MathUtils.clamp(localX, -(target.hitHalfWidth ?? 1.35), target.hitHalfWidth ?? 1.35),
-      y: THREE.MathUtils.clamp(localY, 0, localY > 1.55 ? (target.turretHeight ?? 2.4) : (target.hullHeight ?? 1.7)),
-      z: THREE.MathUtils.clamp(localZ, (target.hitCenterOffsetZ ?? -0.6) - (target.hitHalfLength ?? 2.8), (target.hitCenterOffsetZ ?? -0.6) + (target.hitHalfLength ?? 2.8)),
-    },
-    localDirection: {
-      x: localDirX,
-      y: direction.y,
-      z: localDirZ,
-    },
+    moduleDamageChance: shell.moduleDamageChance,
+    crewCasualtyChance: shell.crewCasualtyChance,
   });
   return result;
 }
@@ -140,14 +160,21 @@ export class ProjectileSystem {
       let targetHit = null;
       for (const target of this.targets) {
         if (target === projectile.shooter || target.destroyed) continue;
-        const hit = segmentTargetHit(start, end, target);
-        if (!hit || (targetHit && hit.t >= targetHit.hit.t)) continue;
-        targetHit = { target, hit };
+        const topDownNonHEShot = projectile.shell.category !== "HE" && projectile.direction.y < -0.72;
+        const candidates = [
+          { hit: segmentTargetHit(start, end, target), component: null },
+          ...(target.kind === "infantry" || topDownNonHEShot ? [] : [segmentVehicleComponentHit(start, end, target)]
+            .filter(Boolean).map((component) => ({ hit: component.hit, component }))),
+        ];
+        for (const candidate of candidates) {
+          if (!candidate.hit || (targetHit && candidate.hit.t >= targetHit.hit.t)) continue;
+          targetHit = { target, ...candidate };
+        }
       }
 
       const worldT = worldHit ? worldHit.distance / Math.max(segmentLength, 1e-6) : Infinity;
       if (targetHit && targetHit.hit.t <= worldT) {
-        this.impact(projectile, targetHit.hit.point, targetHit.target);
+        this.impact(projectile, targetHit.hit.point, targetHit.target, targetHit.component);
         this.removeProjectile(i);
       } else if (worldHit) {
         this.impact(projectile, worldHit.point, null);
@@ -172,22 +199,27 @@ export class ProjectileSystem {
     }
   }
 
-  impact(projectile, point, directTarget) {
+  impact(projectile, point, directTarget, component = null) {
     const { shell } = projectile;
     let directResult = null;
+    const hitResults = [];
     if (directTarget) {
-      directResult = directHit(directTarget, shell, projectile.direction, point);
+      directResult = directHit(directTarget, shell, projectile.direction, point, component);
       directTarget.lastHit = directResult;
+      hitResults.push({ target: directTarget, result: directResult });
     }
 
     if (shell.blastRadius > 0 && shell.blastDamage > 0) {
       for (const target of this.targets) {
         if (target === projectile.shooter || target.destroyed) continue;
-        if (target === directTarget && (directResult?.result === "penetrate" || directResult?.result === "blast-penetrate")) continue;
+        if (target === directTarget && !(shell.category === "HE" && component)) continue;
         const center = new THREE.Vector3(target.position.x, target.position.y + target.hitHeight * 0.5, target.position.z);
         const distance = center.distanceTo(point);
-        const result = resolveBlastHit(target, shell, distance, point);
-        if (!result.result.endsWith("miss") && result.result !== "blast-blocked") target.lastHit = result;
+        const result = resolveBlastHit(target, shell, distance);
+        if (!result.result.endsWith("miss")) {
+          target.lastHit = result;
+          hitResults.push({ target, result });
+        }
       }
     }
 
@@ -205,7 +237,7 @@ export class ProjectileSystem {
       this.impacts.push({ mesh, material, radius: shell.explosionRadius, duration, life: duration });
     }
 
-    this.onImpact({ position: point, shell, directTarget });
+    this.onImpact({ position: point, shell, directTarget, directResult, hitResults });
   }
 
   removeProjectile(index) {

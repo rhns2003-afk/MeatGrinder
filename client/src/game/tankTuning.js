@@ -21,6 +21,22 @@ export const TIGER_TUNING = Object.freeze({
   aimingSpreadStationary: 0.0017, // radians
   aimingSpreadSlow: 0.012, // radians
   aimingSpreadMoving: 0.045, // radians
+  targetFocusBuildSeconds: 4.0, // seconds to reach full focus on one target
+  targetFocusDecaySeconds: 0.8, // seconds to lose focus after aim leaves the target
+  targetFocusTrackAimThreshold: 0.45,
+  targetFocusPrecisionAimThreshold: 0.8,
+  targetFocusTrackAimChance: 0.65,
+  targetFocusBarrelAimChance: 0.2, // barrel is smaller than a track
+  targetFocusTrackDamageChance: 0.9,
+  targetFocusBarrelDamageChance: 0.3,
+  targetFocusBracketLargeScale: 1.25, // frame starts with space around the target
+  targetFocusBracketSmallScale: 0.72, // fully focused frame tightens around its center
+  targetFocusBracketSizeMultiplier: 0.5, // square frame, half the previous target-fit size
+  targetFocusSpreadMultiplier: 0.55, // at full focus, retain this fraction of movement spread
+  apheFocusDamageMinimum: 3,
+  apheFocusDamageMaximum: 6,
+  apcrFocusDamageMinimum: 1,
+  apcrFocusDamageMaximum: 2,
   baseReloadSeconds: 5.0,
   barrelRecoilImpulse: 4.2, // metres per second added to the barrel's spring
   barrelRecoilSpring: 110,

@@ -1,5 +1,5 @@
 // Everything about the tank that is "used up": fuel, ammo and crew.
-import { createCombatState, CREW_ROLES, improvePart, repairTarget } from "./damage.js";
+import { createCombatState, CREW_ROLES, repairTarget } from "./damage.js";
 import { PLAYER_AMMO_CAPACITY, PLAYER_STARTING_AMMO, SHELL_CATEGORY_ORDER } from "./shells.js";
 
 export { CREW_ROLES };
@@ -14,19 +14,24 @@ export function createTankState() {
     ...createCombatState(),
     armor: { front: 10, side: 6, rear: 4, top: 2 },
     turretArmor: { front: 8, side: 4, rear: 4, top: 2 },
-    // Approximate interior bounds used to map projectile impacts to crew positions.
+    activeCrewRoles: [...CREW_ROLES],
+    crewRoleOptions: ["driver", "radio", "gunner", "loader", "commander"],
+    vehicleClass: "armored",
+    maxHealth: 10,
+    health: 10,
+    hasGun: true,
+    hasTracks: true,
+    // Projectile collision bounds match the Tiger's hull footprint.
     hitHalfWidth: 1.35,
     hitHalfLength: 2.8,
     hitCenterOffsetZ: -0.6,
-    hullHeight: 1.7,
-    turretHeight: 2.4,
-    hitRadius: 2.7,
     hitHeight: 2.4,
     fuel: LIMITS.fuel,
     ammo: LIMITS.ammo,
     ammoByType: { ...PLAYER_STARTING_AMMO },
     crewTimer: 0,
     partRepairTimer: 0,
+    partRepairTarget: null,
   };
 }
 
@@ -66,7 +71,7 @@ export function serviceTick(state, dt, engineOff) {
     doing.push("REFUELLING");
   }
 
-  const hurt = CREW_ROLES.find((r) => state.crew[r] !== "ok");
+  const hurt = state.activeCrewRoles.find((r) => state.crew[r] !== "ok");
   if (hurt) {
     doing.push(`REPLACING ${hurt.toUpperCase()}`);
     state.crewTimer += dt;
@@ -79,18 +84,36 @@ export function serviceTick(state, dt, engineOff) {
     state.crewTimer = 0;
   }
 
+  return doing;
+}
+
+const PART_REPAIR_SECONDS = Object.freeze({ gun: 15, leftTrack: 20, rightTrack: 20 });
+
+// Repairs advance only while stopped. The tank stays controllable and can use
+// its weapons while a track is being repaired; a disabled gun remains unable to fire.
+export function repairTick(state, dt, stationary) {
   const target = repairTarget(state);
-  if (target) {
-    doing.push(`REPAIRING ${target.toUpperCase()}`);
-    state.partRepairTimer += dt;
-    if (state.partRepairTimer >= CREW_TIME * 2) {
-      improvePart(state, target);
-      state.partRepairTimer = 0;
-    }
-  } else {
+  if (!target) {
+    state.partRepairTarget = null;
+    state.partRepairTimer = 0;
+    return "";
+  }
+  if (target !== state.partRepairTarget) {
+    state.partRepairTarget = target;
     state.partRepairTimer = 0;
   }
-  return doing;
+  const duration = PART_REPAIR_SECONDS[target] ?? 15;
+  if (stationary) state.partRepairTimer += dt;
+  if (state.partRepairTimer >= duration) {
+    state.parts[target] = "ok";
+    state.partRepairTarget = null;
+    state.partRepairTimer = 0;
+    return `${target.toUpperCase()} REPAIRED`;
+  }
+  const remaining = Math.ceil(duration - state.partRepairTimer);
+  return stationary
+    ? `REPAIRING ${target.toUpperCase()} ${remaining}s`
+    : `REPAIR PAUSED ${target.toUpperCase()} · STOP TO REPAIR (${remaining}s)`;
 }
 
 // TEMPORARY: stands in for combat damage until the real damage model exists
@@ -104,7 +127,7 @@ export function debugDamage(state) {
   }
   state.ammo = SHELL_CATEGORY_ORDER.reduce((sum, type) => sum + state.ammoByType[type], 0);
   state.fuel = Math.max(0, state.fuel - 80);
-  const healthy = CREW_ROLES.filter((r) => state.crew[r] === "ok");
+  const healthy = state.activeCrewRoles.filter((r) => state.crew[r] === "ok");
   if (healthy.length) {
     const role = healthy[Math.floor(Math.random() * healthy.length)];
     state.crewHp[role] = Math.random() < 0.5 ? 0 : 2;
