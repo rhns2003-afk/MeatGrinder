@@ -29,6 +29,9 @@ export class EngineAudio {
     const master = context.createGain();
     master.gain.value = 0;
     master.connect(context.destination);
+    const sfxBus = context.createGain();
+    sfxBus.gain.value = 0.7;
+    sfxBus.connect(context.destination);
 
     const filter = context.createBiquadFilter();
     filter.type = "lowpass";
@@ -68,7 +71,7 @@ export class EngineAudio {
     noise.start();
 
     this.context = context;
-    this.nodes = { master, filter, low, lowGain, harmonic, harmonicGain, noiseFilter, noiseGain };
+    this.nodes = { master, sfxBus, filter, low, lowGain, harmonic, harmonicGain, noiseFilter, noiseGain, noiseBuffer };
   }
 
   setEngineOn(on, playStart = false) {
@@ -105,6 +108,58 @@ export class EngineAudio {
     oscillator.connect(gain).connect(this.nodes.filter);
     oscillator.start(now);
     oscillator.stop(now + ENGINE_AUDIO_TUNING.startSoundDuration + 0.03);
+  }
+
+  playShellShot(shell) {
+    if (!this.context || !this.nodes) return;
+    const sound = shell.category === "APCR"
+      ? { frequencyStart: 190, frequencyEnd: 48, duration: 0.24, toneVolume: 0.4, noiseVolume: 0.34, noiseFrequency: 1450, wave: "square" }
+      : shell.category === "HE"
+        ? { frequencyStart: 82, frequencyEnd: 28, duration: 0.4, toneVolume: 0.46, noiseVolume: 0.42, noiseFrequency: 900, wave: "sawtooth" }
+        : { frequencyStart: 105, frequencyEnd: 34, duration: 0.32, toneVolume: 0.48, noiseVolume: 0.38, noiseFrequency: 1050, wave: "sawtooth" };
+    this.playTransient(sound);
+  }
+
+  playShellImpact(shell) {
+    if (!this.context || !this.nodes) return;
+    const sound = shell.category === "HE"
+      ? { frequencyStart: 72, frequencyEnd: 24, duration: 0.58, toneVolume: 0.42, noiseVolume: 0.5, noiseFrequency: 520, wave: "sawtooth" }
+      : shell.category === "APHE"
+        ? { frequencyStart: 112, frequencyEnd: 38, duration: 0.38, toneVolume: 0.34, noiseVolume: 0.32, noiseFrequency: 760, wave: "triangle" }
+        : { frequencyStart: 920, frequencyEnd: 190, duration: 0.16, toneVolume: 0.22, noiseVolume: 0.22, noiseFrequency: 1900, wave: "square" };
+    this.playTransient(sound);
+  }
+
+  playTransient({ frequencyStart, frequencyEnd, duration, toneVolume, noiseVolume, noiseFrequency, wave }) {
+    const context = this.context;
+    const now = context.currentTime;
+    const tone = context.createOscillator();
+    const toneGain = context.createGain();
+    const toneFilter = context.createBiquadFilter();
+    tone.type = wave;
+    tone.frequency.setValueAtTime(frequencyStart, now);
+    tone.frequency.exponentialRampToValueAtTime(Math.max(20, frequencyEnd), now + duration);
+    toneFilter.type = "lowpass";
+    toneFilter.frequency.setValueAtTime(noiseFrequency * 1.4, now);
+    toneFilter.frequency.exponentialRampToValueAtTime(Math.max(100, noiseFrequency * 0.35), now + duration);
+    toneGain.gain.setValueAtTime(Math.max(0.0001, toneVolume), now);
+    toneGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    tone.connect(toneFilter).connect(toneGain).connect(this.nodes.sfxBus);
+    tone.start(now);
+    tone.stop(now + duration + 0.02);
+
+    const noise = context.createBufferSource();
+    const noiseFilter = context.createBiquadFilter();
+    const noiseGain = context.createGain();
+    noise.buffer = this.nodes.noiseBuffer;
+    noiseFilter.type = "lowpass";
+    noiseFilter.frequency.setValueAtTime(noiseFrequency, now);
+    noiseFilter.frequency.exponentialRampToValueAtTime(Math.max(100, noiseFrequency * 0.3), now + duration);
+    noiseGain.gain.setValueAtTime(Math.max(0.0001, noiseVolume), now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    noise.connect(noiseFilter).connect(noiseGain).connect(this.nodes.sfxBus);
+    noise.start(now);
+    noise.stop(now + duration + 0.02);
   }
 
   update(starting, load) {

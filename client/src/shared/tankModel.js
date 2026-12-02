@@ -128,6 +128,8 @@ function geometryFor(part, skins) {
 // ---------- Build a tank from a model ----------
 export function buildTiger(skins, model = loadModel()) {
   const root = new THREE.Group();
+  const body = new THREE.Group(); // movable tank visuals, separate from the collision root
+  root.add(body);
   const textures = {};
   const disposables = [];
   const allMeshes = [];
@@ -141,11 +143,13 @@ export function buildTiger(skins, model = loadModel()) {
 
   const turret = new THREE.Group();
   turret.position.y = 1.55;
-  root.add(turret);
+  body.add(turret);
   const gun = new THREE.Group(); // pivot for the gun (elevation comes later)
   gun.position.y = 0.5;
   turret.add(gun);
-  const parents = { hull: root, turret, gun };
+  const gunRecoil = new THREE.Group(); // meshes slide back while the gun pivot keeps its aim
+  gun.add(gunRecoil);
+  const parents = { hull: body, turret, gun: gunRecoil };
 
   function materialFor(part) {
     if (skins[part.skin]) return new THREE.MeshLambertMaterial({ map: textures[part.skin] });
@@ -199,8 +203,10 @@ export function buildTiger(skins, model = loadModel()) {
 
   return {
     root,
+    body,
     turret,
     gun,
+    gunRecoil,
     textures,
     meshes,
     allMeshes,

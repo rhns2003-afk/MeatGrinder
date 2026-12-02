@@ -5,10 +5,12 @@ import { SmokeSystem } from "./shared/smoke.js";
 import { initModel, loadModel } from "./shared/modelData.js";
 import { loadMission, buildWorld, collide, tileAt } from "./game/mission.js";
 import { createTankState, stepFuel, serviceTick, debugDamage, LIMITS } from "./game/tankState.js";
-import { capabilities, resolveHit } from "./game/damage.js";
+import { capabilities, createCombatUnit, resolveHit } from "./game/damage.js";
 import { HULL_HALF_WIDTH, HULL_HALF_LENGTH, HULL_CENTER_OFFSET } from "./game/hull.js";
 import { TIGER_TUNING } from "./game/tankTuning.js";
 import { EngineAudio } from "./shared/engineAudio.js";
+import { ProjectileSystem } from "./game/projectiles.js";
+import { PLAYER_AMMO_CAPACITY, PLAYER_SHELLS, SHELL_CATEGORY_ORDER } from "./game/shells.js";
 
 // ---------- Low-res rendering ----------
 const LOW_H = 270;     // internal render height in pixels
@@ -167,27 +169,27 @@ async function main() {
   scene.add(tank.root);
   const muzzle = new THREE.Object3D();
   muzzle.position.set(0, 0, 4.9);
-  tank.gun.add(muzzle);
+  tank.gunRecoil.add(muzzle);
   // Visualize the same rectangular footprint used by world collision checks.
   const hitbox = new THREE.Group();
   const hitboxMaterial = new THREE.LineBasicMaterial({
     color: 0x39ff88, side: THREE.DoubleSide, transparent: true, opacity: 0.9,
     depthWrite: false,
   });
-  const outline = new THREE.BufferGeometry().setFromPoints([
-    new THREE.Vector3(-HULL_HALF_WIDTH, 0.08, HULL_CENTER_OFFSET - HULL_HALF_LENGTH),
-    new THREE.Vector3(HULL_HALF_WIDTH, 0.08, HULL_CENTER_OFFSET - HULL_HALF_LENGTH),
-    new THREE.Vector3(HULL_HALF_WIDTH, 0.08, HULL_CENTER_OFFSET + HULL_HALF_LENGTH),
-    new THREE.Vector3(-HULL_HALF_WIDTH, 0.08, HULL_CENTER_OFFSET + HULL_HALF_LENGTH),
-  ]);
-  hitbox.add(new THREE.LineLoop(outline, hitboxMaterial));
+  const playerHitboxShape = new THREE.EdgesGeometry(new THREE.BoxGeometry(
+    HULL_HALF_WIDTH * 2, 1.8, HULL_HALF_LENGTH * 2,
+  ));
+  const playerHitboxLines = new THREE.LineSegments(playerHitboxShape, hitboxMaterial);
+  playerHitboxLines.position.set(0, 0.9, HULL_CENTER_OFFSET);
+  hitbox.add(playerHitboxLines);
   hitbox.visible = false;
   tank.root.add(hitbox);
   const hitboxToggle = document.getElementById("hitbox-toggle");
   hitboxToggle.addEventListener("click", () => {
     hitbox.visible = !hitbox.visible;
+    for (const target of testTargets) target.debugHitbox.visible = hitbox.visible;
     hitboxToggle.setAttribute("aria-pressed", String(hitbox.visible));
-    hitboxToggle.textContent = hitbox.visible ? "Hide tank collision shape" : "Show tank collision shape";
+    hitboxToggle.textContent = hitbox.visible ? "Hide hitboxes" : "Show hitboxes";
   });
   const spawn = mission.playerSpawns[0];
   tank.root.position.set(spawn.x, 0, spawn.z);
@@ -197,6 +199,115 @@ async function main() {
   const wheels = (tank.tagged.wheel ?? []).map((m) => ({ mesh: m, side: sideOf(m) }));
 
   const smoke = new SmokeSystem(scene, 160);
+  const projectileSystem = new ProjectileSystem(scene, world.group, ({ position, shell }) => {
+    engineAudio.playShellImpact(shell);
+    const count = shell.category === "HE" ? 24 : shell.category === "APHE" ? 7 : 0;
+    for (let i = 0; i < count; i++) {
+      smoke.emit(position, {
+        vel: new THREE.Vector3(
+          (Math.random() - 0.5) * shell.explosionRadius * 1.2,
+          0.8 + Math.random() * (shell.category === "HE" ? 2.8 : 1.4),
+          (Math.random() - 0.5) * shell.explosionRadius * 1.2
+        ),
+        size0: 0.12, size1: shell.category === "HE" ? 2.2 : 0.8,
+        life: shell.category === "HE" ? 1.4 : 0.8,
+        alpha: shell.category === "HE" ? 0.75 : 0.55,
+        shade: shell.category === "HE" ? 0.22 : 0.38,
+      });
+    }
+  });
+  const testTargets = [];
+  const testForward = new THREE.Vector3(Math.sin(spawn.heading ?? 0), 0, Math.cos(spawn.heading ?? 0));
+  const testRight = new THREE.Vector3(Math.cos(spawn.heading ?? 0), 0, -Math.sin(spawn.heading ?? 0));
+  const makeTargetPosition = (forward, right) => new THREE.Vector3(spawn.x, 0, spawn.z)
+    .addScaledVector(testForward, forward).addScaledVector(testRight, right);
+  const makeDebugHitbox = (target, color) => {
+    const geometry = new THREE.EdgesGeometry(new THREE.BoxGeometry(
+      target.hitHalfWidth * 2, target.hitHeight, target.hitHalfLength * 2,
+    ));
+    const lines = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({
+      color, transparent: true, opacity: 0.95, depthWrite: false,
+    }));
+    lines.position.set(0, target.hitHeight * 0.5, target.hitCenterOffsetZ);
+    lines.visible = hitbox.visible;
+    return lines;
+  };
+  const addTankTarget = ({ id, name, forward, right, openTop = false }) => {
+    const position = makeTargetPosition(forward, right);
+    const heading = (spawn.heading ?? 0) + Math.PI;
+    const target = createCombatUnit({
+      id, position, heading, openTop,
+      armor: openTop ? { front: 4, side: 3, rear: 2, top: 1 } : undefined,
+      turretArmor: openTop ? { front: 2, side: 2, rear: 2, top: 0 } : undefined,
+    });
+    target.name = name;
+    const root = new THREE.Group();
+    root.position.copy(position);
+    root.rotation.y = heading;
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(2.7, 1.35, 5.6), new THREE.MeshLambertMaterial({ color: openTop ? 0x76634b : 0x667258 }));
+    hull.position.set(0, 0.75, -0.6);
+    root.add(hull);
+    for (const side of [-1, 1]) {
+      const track = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.72, 5.5), new THREE.MeshLambertMaterial({ color: 0x292d2b }));
+      track.position.set(side * 1.42, 0.43, -0.6);
+      root.add(track);
+    }
+    const turret = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.78, 2.25), new THREE.MeshLambertMaterial({ color: openTop ? 0x9b7950 : 0x788265 }));
+    turret.position.set(0, 1.75, -0.25);
+    root.add(turret);
+    if (openTop) {
+      const crewShield = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.25, 1.6), new THREE.MeshLambertMaterial({ color: 0x4f493d }));
+      crewShield.position.set(0, 2.12, -0.3);
+      root.add(crewShield);
+    }
+    const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.24, 3.3), new THREE.MeshLambertMaterial({ color: 0x343834 }));
+    barrel.position.set(0, 1.83, 1.95);
+    root.add(barrel);
+    const marker = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.35, 0.65), new THREE.MeshLambertMaterial({ color: 0xb34e3d }));
+    marker.position.set(0, 2.25, -0.55);
+    root.add(marker);
+    const debugHitbox = makeDebugHitbox(target, openTop ? 0xffd34e : 0x43e9ff);
+    root.add(debugHitbox);
+    target.visualRoot = root;
+    target.debugHitbox = debugHitbox;
+    target.name = name;
+    scene.add(root);
+    projectileSystem.addTarget(target);
+    testTargets.push(target);
+  };
+  const addInfantryTarget = (index, forward, right) => {
+    const position = makeTargetPosition(forward, right);
+    const target = createCombatUnit({
+      id: `test-infantry-${index}`, kind: "infantry", position,
+      hitRadius: 0.4, hitHeight: 1.8, hitHalfWidth: 0.3, hitHalfLength: 0.3,
+      hitCenterOffsetZ: 0, health: 5,
+    });
+    target.name = `Infantry ${index}`;
+    const root = new THREE.Group();
+    root.position.copy(position);
+    const uniform = new THREE.MeshLambertMaterial({ color: 0x6b765d });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.92, 0.34), uniform);
+    body.position.y = 0.98;
+    root.add(body);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.4, 0.4), new THREE.MeshLambertMaterial({ color: 0xc5a47c }));
+    head.position.y = 1.65;
+    root.add(head);
+    const legs = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.72, 0.35), new THREE.MeshLambertMaterial({ color: 0x393d36 }));
+    legs.position.y = 0.38;
+    root.add(legs);
+    const debugHitbox = makeDebugHitbox(target, 0xff6c6c);
+    root.add(debugHitbox);
+    target.visualRoot = root;
+    target.debugHitbox = debugHitbox;
+    scene.add(root);
+    projectileSystem.addTarget(target);
+    testTargets.push(target);
+  };
+  addTankTarget({ id: "test-armored-tank", name: "Armored test tank", forward: 17, right: -2.5 });
+  addTankTarget({ id: "test-open-top", name: "Open-top test vehicle", forward: 25, right: 3.5, openTop: true });
+  addInfantryTarget(1, 13, 5.2);
+  addInfantryTarget(2, 15, 6.6);
+  addInfantryTarget(3, 17, 8);
   const engineLabel = document.getElementById("engine");
 
   let heading = spawn.heading ?? 0;
@@ -211,6 +322,10 @@ async function main() {
   let startTimer = 0; // seconds left while the engine is starting
   const STARTUP_TIME = 1.2;
   let aiming = false;
+  let selectedShellCategory = "APHE";
+  let reloadRemaining = 0;
+  let barrelRecoil = 0, barrelRecoilVelocity = 0;
+  let hullRecoil = 0, hullRecoilVelocity = 0;
   const muzzleWorld = new THREE.Vector3();
   const shellDirection = new THREE.Vector3();
   const predictedImpact = new THREE.Vector3();
@@ -247,10 +362,14 @@ async function main() {
   impactCursor.visible = false;
 
   window.addEventListener("mousedown", (e) => {
-    if (e.button !== 2) return;
-    e.preventDefault();
-    mouse.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
-    aiming = true;
+    if (e.button === 2) {
+      e.preventDefault();
+      mouse.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+      aiming = true;
+    } else if (e.button === 0 && aiming) {
+      e.preventDefault();
+      fireSelectedShell();
+    }
   });
   window.addEventListener("mouseup", (e) => {
     if (e.button !== 2) return;
@@ -279,6 +398,8 @@ async function main() {
   });
   window.addEventListener("keydown", (e) => {
     if (e.repeat) return;
+    const shellIndex = { Digit1: 0, Digit2: 1, Digit3: 2 }[e.code];
+    if (shellIndex !== undefined) selectedShellCategory = SHELL_CATEGORY_ORDER[shellIndex];
     if (e.code === "KeyK") {
       // Temporary combat hook: press K to simulate a frontal hit while combat is built.
       debugDamage(state);
@@ -302,8 +423,43 @@ async function main() {
   const camFwd = new THREE.Vector3();
   const clock = new THREE.Clock();
 
+  function spreadForSpeed(currentSpeed) {
+    const still = TIGER_TUNING.aimingStationarySpeedThreshold;
+    const slow = TIGER_TUNING.aimingSlowSpeedThreshold;
+    if (currentSpeed <= still) return TIGER_TUNING.aimingSpreadStationary;
+    if (currentSpeed <= slow) {
+      const t = (currentSpeed - still) / Math.max(slow - still, 0.001);
+      return THREE.MathUtils.lerp(TIGER_TUNING.aimingSpreadStationary, TIGER_TUNING.aimingSpreadSlow, t);
+    }
+    const t = THREE.MathUtils.clamp((currentSpeed - slow) / Math.max(TIGER_TUNING.forwardTopSpeed - slow, 0.001), 0, 1);
+    return THREE.MathUtils.lerp(TIGER_TUNING.aimingSpreadSlow, TIGER_TUNING.aimingSpreadMoving, t);
+  }
+
+  function fireSelectedShell() {
+    const abilities = capabilities(state);
+    if (!aiming || !abilities.canFire || reloadRemaining > 0) return;
+    if (state.ammoByType[selectedShellCategory] < 1) return;
+    tank.root.updateMatrixWorld(true);
+    muzzle.getWorldPosition(muzzleWorld);
+    tank.gun.getWorldDirection(shellDirection);
+    projectileSystem.fire({
+      origin: muzzleWorld,
+      direction: shellDirection,
+      shell: PLAYER_SHELLS[selectedShellCategory],
+      shooter: state,
+      spreadRadians: spreadForSpeed(Math.abs(speed)) * abilities.spreadMul,
+    });
+    engineAudio.playShellShot(PLAYER_SHELLS[selectedShellCategory]);
+    barrelRecoilVelocity += TIGER_TUNING.barrelRecoilImpulse;
+    hullRecoilVelocity += TIGER_TUNING.hullRecoilImpulse;
+    state.ammoByType[selectedShellCategory] -= 1;
+    state.ammo -= 1;
+    reloadRemaining = TIGER_TUNING.baseReloadSeconds * abilities.reloadMul;
+  }
+
   function frame() {
     const dt = Math.min(clock.getDelta(), 0.05);
+    reloadRemaining = Math.max(0, reloadRemaining - dt);
     const abilities = capabilities(state);
 
     if (engineOn && startTimer > 0) startTimer = Math.max(0, startTimer - dt);
@@ -388,8 +544,8 @@ async function main() {
       tank.root.updateMatrixWorld(true);
       muzzle.getWorldPosition(muzzleWorld);
       const range = Math.hypot(aimPoint.x - muzzleWorld.x, aimPoint.z - muzzleWorld.z);
-      const muzzleSpeed = TIGER_TUNING.aimingShellMuzzleSpeed;
-      const gravity = TIGER_TUNING.aimingGravity;
+      const muzzleSpeed = PLAYER_SHELLS[selectedShellCategory].muzzleVelocity;
+      const gravity = PLAYER_SHELLS[selectedShellCategory].gravity;
       const height = aimPoint.y - muzzleWorld.y;
       const speedSquared = muzzleSpeed * muzzleSpeed;
       const discriminant = speedSquared * speedSquared - gravity * (gravity * range * range + 2 * height * speedSquared);
@@ -415,6 +571,20 @@ async function main() {
     } else {
       hasPredictedImpact = false;
     }
+
+    const barrelRecoilAcceleration =
+      -TIGER_TUNING.barrelRecoilSpring * barrelRecoil - TIGER_TUNING.barrelRecoilDamping * barrelRecoilVelocity;
+    barrelRecoilVelocity += barrelRecoilAcceleration * dt;
+    barrelRecoil = Math.max(0, barrelRecoil + barrelRecoilVelocity * dt);
+    if (barrelRecoil === 0 && barrelRecoilVelocity < 0) barrelRecoilVelocity = 0;
+    tank.gunRecoil.position.z = -barrelRecoil;
+
+    const hullRecoilAcceleration =
+      -TIGER_TUNING.hullRecoilSpring * hullRecoil - TIGER_TUNING.hullRecoilDamping * hullRecoilVelocity;
+    hullRecoilVelocity += hullRecoilAcceleration * dt;
+    hullRecoil = Math.max(0, hullRecoil + hullRecoilVelocity * dt);
+    if (hullRecoil === 0 && hullRecoilVelocity < 0) hullRecoilVelocity = 0;
+    tank.body.position.z = -hullRecoil;
 
     // ---------- Exhaust smoke ----------
     tank.root.updateMatrixWorld(true); // so exhaust positions are current
@@ -446,6 +616,8 @@ async function main() {
         });
       }
     });
+    projectileSystem.update(dt);
+    for (const target of testTargets) target.visualRoot.visible = !target.destroyed;
     smoke.update(dt);
 
     engineLabel.textContent =
@@ -475,11 +647,19 @@ async function main() {
     if (state.lastHit) notes.push(`LAST HIT: ${state.lastHit.result.toUpperCase()}${state.lastHit.effects.length ? ` — ${state.lastHit.effects.join(", ")}` : ""}`);
     if (!abilities.canDrive) notes.push("MOBILITY DISABLED");
     if (camp && !notes.length) notes.push("fully stocked");
-    const crew = Object.entries(state.crew).map(([r, s]) => `${r.slice(0, 3).toUpperCase()} ${s}`).join(" · ");
+    const crew = Object.entries(state.crew).map(([r, s]) => `${r.slice(0, 3).toUpperCase()} ${s} ${Math.floor(state.crewHp[r])}/5HP`).join(" · ");
+    const targetReadout = testTargets.map((target) => {
+      if (target.kind === "infantry") return `${target.name}: ${Math.floor(target.health)}/5 HP${target.destroyed ? " OUT" : ""}`;
+      const crewReadout = Object.entries(target.crewHp).map(([role, hp]) => `${role.slice(0, 3).toUpperCase()}${Math.floor(hp)}`).join(" ");
+      return `${target.name}: ${crewReadout}${target.lastHit ? `  ${target.lastHit.result.toUpperCase()}` : ""}${target.destroyed ? " DESTROYED" : ""}`;
+    });
     status.textContent = [
       objective,
       `FUEL ${Math.round(state.fuel)}/${LIMITS.fuel} L   AMMO ${Math.floor(state.ammo)}/${LIMITS.ammo}` + (state.fuel <= 0 ? "   OUT OF FUEL" : ""),
+      `SHELL ${selectedShellCategory}  PEN ${PLAYER_SHELLS[selectedShellCategory].penetration}  ${Math.floor(state.ammoByType[selectedShellCategory])}/${PLAYER_AMMO_CAPACITY[selectedShellCategory]}  [1 APHE  2 HE  3 APCR]${reloadRemaining > 0 ? `  RELOAD ${reloadRemaining.toFixed(1)}s` : ""}`,
       `CREW ${crew}`,
+      "TEST TARGETS  (hitboxes toggle above)",
+      ...targetReadout,
       camp ? `${camp.name}: ${notes.join(" · ")}` : "",
     ].filter(Boolean).join("\n");
 

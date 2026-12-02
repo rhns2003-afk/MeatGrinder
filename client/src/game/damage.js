@@ -10,10 +10,17 @@ export const PART_NAMES = {
   turretRing: "turret ring",
   ammoRack: "ammo rack",
 };
+export const CREW_HP = 5;
+// Positions are metres from the vehicle origin; +Z is the front, +X is left.
+export const CREW_STATIONS = Object.freeze({
+  commander: Object.freeze({ x: 0.45, y: 2.3, z: -0.55 }),
+  gunner: Object.freeze({ x: -0.42, y: 1.8, z: -0.2 }),
+  loader: Object.freeze({ x: 0.42, y: 1.8, z: -0.2 }),
+  driver: Object.freeze({ x: 0.35, y: 0.95, z: 1.75 }),
+  radio: Object.freeze({ x: -0.55, y: 0.95, z: 1.55 }),
+});
 
 const PART_STEP = { ok: "damaged", damaged: "disabled", disabled: "disabled" };
-const CREW_STEP = { ok: "wounded", wounded: "out", out: "out" };
-
 // When a shell gets inside, what does it find? Higher number = more likely.
 const TURRET_INSIDE = { gun: 2, turretRing: 2, gunner: 2, loader: 2, commander: 2, ammoRack: 1 };
 const HULL_INSIDE = {
@@ -28,6 +35,7 @@ export function createCombatState() {
   return {
     parts: Object.fromEntries(Object.keys(PART_NAMES).map((p) => [p, "ok"])),
     crew: Object.fromEntries(CREW_ROLES.map((r) => [r, "ok"])),
+    crewHp: Object.fromEntries(CREW_ROLES.map((r) => [r, CREW_HP])),
     destroyed: false,
   };
 }
@@ -48,34 +56,54 @@ function stepPart(unit, name, steps, out) {
   if (unit.parts[name] !== before) out.effects.push(`${PART_NAMES[name]} ${unit.parts[name].toUpperCase()}`);
 }
 
-function stepCrew(unit, role, steps, out) {
-  const before = unit.crew[role];
-  for (let i = 0; i < steps; i++) unit.crew[role] = CREW_STEP[unit.crew[role]];
-  if (unit.crew[role] !== before) out.effects.push(`${role} ${unit.crew[role].toUpperCase()}`);
+function damageCrew(unit, role, damage, out) {
+  if (damage <= 0 || unit.crew[role] === "out") return;
+  unit.crewHp ??= Object.fromEntries(CREW_ROLES.map((r) => [r, unit.crew[r] === "wounded" ? 2 : unit.crew[r] === "out" ? 0 : CREW_HP]));
+  const before = unit.crewHp[role] ?? CREW_HP;
+  const after = Math.max(0, before - damage);
+  unit.crewHp[role] = after;
+  unit.crew[role] = after <= 0 ? "out" : after < CREW_HP ? "wounded" : "ok";
+  if (after < before) out.effects.push(`${role} -${Math.round((before - after) * 10) / 10} HP (${after}/${CREW_HP})`);
 }
 
 function penetrate(unit, hit, rand, out) {
+  const damagePower = Math.max(0, hit.postPenDamage ?? 1);
   const table = hit.zone === "turret" ? TURRET_INSIDE : HULL_INSIDE[hit.face] ?? HULL_INSIDE.side;
-  const found = pickWeighted(table, rand);
+  const partTable = Object.fromEntries(Object.entries(table).filter(([name]) => name in PART_NAMES));
+  const found = pickWeighted(partTable, rand);
 
   if (found === "ammoRack") {
-    const chance = unit.parts.ammoRack === "ok" ? 0.55 : 0.9; // a damaged rack is much worse
-    if (rand() < chance) {
+    const chance = (unit.parts.ammoRack === "ok" ? 0.55 : 0.9) * (hit.ammoDetonationChance ?? 0.2);
+    if (damagePower > 0 && rand() < chance) {
       unit.destroyed = true;
       out.explosion = true;
       out.effects.push("AMMO RACK DETONATED");
       return;
     }
-    stepPart(unit, "ammoRack", 1, out);
+    if (damagePower > 0) stepPart(unit, "ammoRack", 1, out);
   } else if (found in PART_NAMES) {
-    stepPart(unit, found, rand() < 0.3 ? 2 : 1, out);
-  } else {
-    stepCrew(unit, found, rand() < 0.5 ? 2 : 1, out);
+    if (damagePower > 0) stepPart(unit, found, rand() < 0.2 ? 2 : 1, out);
   }
 
-  // Spall: shards from the inside of the armour can hurt anyone
-  for (let i = 0; i < 2; i++) {
-    if (rand() < 0.4) stepCrew(unit, CREW_ROLES[Math.floor(rand() * CREW_ROLES.length)], 1, out);
+  const point = hit.localPoint ?? { x: 0, y: 0, z: 0 };
+  if (hit.damageMode === "line") {
+    const direction = hit.localDirection ?? { x: 0, y: 0, z: -1 };
+    const dirLength = Math.hypot(direction.x, direction.y, direction.z) || 1;
+    for (const role of CREW_ROLES) {
+      const station = CREW_STATIONS[role];
+      const dx = station.x - point.x, dy = station.y - point.y, dz = station.z - point.z;
+      const along = (dx * direction.x + dy * direction.y + dz * direction.z) / dirLength;
+      if (along < 0 || along > 6) continue;
+      const distance = Math.hypot(dx - direction.x / dirLength * along, dy - direction.y / dirLength * along, dz - direction.z / dirLength * along);
+      if (distance <= (hit.crewLineRadius ?? 0.38)) damageCrew(unit, role, damagePower, out);
+    }
+  } else {
+    for (const role of CREW_ROLES) {
+      const station = CREW_STATIONS[role];
+      const distance = Math.hypot(station.x - point.x, station.y - point.y, station.z - point.z);
+      const falloff = Math.max(0, distance - (hit.crewDamageFalloffStart ?? 0)) * (hit.crewDamageFalloffPerMeter ?? 0.8);
+      damageCrew(unit, role, Math.max(0, damagePower - falloff), out);
+    }
   }
 }
 
@@ -97,7 +125,8 @@ export function resolveHit(unit, hit, rand = Math.random) {
     stepPart(unit, "gun", 1, out); // the barrel is not armoured either
     out.result = "gun";
   } else {
-    const armor = unit.armor[hit.face] ?? 50;
+    const armorTable = hit.zone === "turret" ? (unit.turretArmor ?? unit.armor) : unit.armor;
+    const armor = armorTable[hit.face] ?? 50;
     out.eff = armor / Math.max(hit.cosInc, 0.3); // angled armour is effectively thicker
     if (hit.cosInc < 0.34) out.result = "ricochet"; // grazing hit, over about 70 degrees
     else if (hit.pen < out.eff) out.result = "bounce";
@@ -113,6 +142,64 @@ export function resolveHit(unit, hit, rand = Math.random) {
   }
   out.destroyed = unit.destroyed;
   return out;
+}
+
+// Reusable unit state for player and enemy vehicles/infantry. `position` can be
+// a THREE.Vector3 or any {x,y,z} object; rendering is kept out of this module.
+export function createCombatUnit({
+  id, position = { x: 0, y: 0, z: 0 }, heading = 0, kind = "vehicle",
+  armor = { front: 10, side: 6, rear: 4, top: 2 },
+  turretArmor = { front: 8, side: 4, rear: 4, top: 2 }, openTop = false,
+  hitRadius = kind === "infantry" ? 0.4 : 2.7,
+  hitHeight = kind === "infantry" ? 1.8 : 2.4,
+  hitHalfWidth = kind === "infantry" ? 0.3 : 1.35,
+  hitHalfLength = kind === "infantry" ? 0.3 : 2.8,
+  hitCenterOffsetZ = kind === "infantry" ? 0 : -0.6,
+  hullHeight = 1.7,
+  turretHeight = 2.4,
+  health = kind === "infantry" ? 5 : 100,
+} = {}) {
+  return {
+    ...createCombatState(), id, position, heading, kind,
+    armor: { ...armor, ...(openTop ? { top: 0 } : {}) },
+    turretArmor: { ...turretArmor, ...(openTop ? { top: 0 } : {}) }, openTop,
+    hitRadius, hitHeight, hitHalfWidth, hitHalfLength, hitCenterOffsetZ, hullHeight, turretHeight, health,
+  };
+}
+
+// HE blast damages infantry by health and can affect open-top/roof-light vehicles.
+export function resolveBlastHit(unit, shell, distance, impactPoint = unit.position, rand = Math.random) {
+  if (unit.destroyed || shell.blastRadius <= 0 || shell.blastDamage <= 0 || distance >= shell.blastRadius) {
+    return { result: "blast-miss", effects: [], destroyed: !!unit.destroyed };
+  }
+  const falloff = 1 - distance / shell.blastRadius;
+  const damage = shell.blastDamage * falloff;
+  if (unit.kind === "infantry") {
+    unit.health = Math.max(0, unit.health - damage);
+    if (unit.health === 0) unit.destroyed = true;
+    return { result: "blast", effects: [`INFANTRY BLAST DAMAGE ${Math.round(damage)}`], destroyed: unit.destroyed };
+  }
+  const roofArmor = unit.openTop ? 0 : (unit.armor.top ?? 50);
+  const blastPen = shell.penetration * falloff;
+  if (blastPen < roofArmor) return { result: "blast-blocked", effects: [], destroyed: !!unit.destroyed };
+  const dx = impactPoint.x - unit.position.x;
+  const dz = impactPoint.z - unit.position.z;
+  const rightX = Math.cos(unit.heading), rightZ = -Math.sin(unit.heading);
+  const forwardX = Math.sin(unit.heading), forwardZ = Math.cos(unit.heading);
+  const result = resolveHit(unit, {
+    zone: "hull", face: "top", cosInc: 1, pen: blastPen,
+    postPenDamage: shell.postPenDamage * falloff,
+    damageMode: shell.damageMode,
+    crewDamageFalloffStart: shell.crewDamageFalloffStart,
+    crewDamageFalloffPerMeter: shell.crewDamageFalloffPerMeter,
+    crewLineRadius: shell.crewLineRadius,
+    localPoint: {
+      x: dx * rightX + dz * rightZ,
+      y: impactPoint.y - unit.position.y,
+      z: dx * forwardX + dz * forwardZ,
+    },
+  }, rand);
+  return { ...result, result: `blast-${result.result}` };
 }
 
 // What a unit can still do, given its damage. Everything is a multiplier, so tuning is easy.

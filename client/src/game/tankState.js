@@ -1,5 +1,6 @@
 // Everything about the tank that is "used up": fuel, ammo and crew.
 import { createCombatState, CREW_ROLES, improvePart, repairTarget } from "./damage.js";
+import { PLAYER_AMMO_CAPACITY, PLAYER_STARTING_AMMO, SHELL_CATEGORY_ORDER } from "./shells.js";
 
 export { CREW_ROLES };
 export const LIMITS = { fuel: 540, ammo: 92 };
@@ -11,10 +12,19 @@ const CREW_TIME = 2.5;  // seconds to replace one crew member
 export function createTankState() {
   return {
     ...createCombatState(),
-    // Approximate armour values in mm; tune these for your chosen tank.
-    armor: { front: 100, side: 80, rear: 80, top: 25 },
+    armor: { front: 10, side: 6, rear: 4, top: 2 },
+    turretArmor: { front: 8, side: 4, rear: 4, top: 2 },
+    // Approximate interior bounds used to map projectile impacts to crew positions.
+    hitHalfWidth: 1.35,
+    hitHalfLength: 2.8,
+    hitCenterOffsetZ: -0.6,
+    hullHeight: 1.7,
+    turretHeight: 2.4,
+    hitRadius: 2.7,
+    hitHeight: 2.4,
     fuel: LIMITS.fuel,
     ammo: LIMITS.ammo,
+    ammoByType: { ...PLAYER_STARTING_AMMO },
     crewTimer: 0,
     partRepairTimer: 0,
   };
@@ -32,7 +42,23 @@ export function serviceTick(state, dt, engineOff) {
   const doing = [];
 
   if (state.ammo < LIMITS.ammo) {
-    state.ammo = Math.min(LIMITS.ammo, state.ammo + AMMO_RATE * dt);
+    let remaining = Math.min(AMMO_RATE * dt, LIMITS.ammo - state.ammo);
+    let added = 0;
+    while (remaining > 0.00001) {
+      const available = SHELL_CATEGORY_ORDER.filter((type) => state.ammoByType[type] < PLAYER_AMMO_CAPACITY[type]);
+      if (!available.length) break;
+      const share = remaining / available.length;
+      let cycleAdded = 0;
+      for (const type of available) {
+        const amount = Math.min(share, PLAYER_AMMO_CAPACITY[type] - state.ammoByType[type]);
+        state.ammoByType[type] += amount;
+        remaining -= amount;
+        added += amount;
+        cycleAdded += amount;
+      }
+      if (cycleAdded <= 0.00001) break;
+    }
+    state.ammo = Math.min(LIMITS.ammo, state.ammo + added);
     doing.push("RESUPPLYING AMMO");
   }
   if (engineOff && state.fuel < LIMITS.fuel) {
@@ -46,6 +72,7 @@ export function serviceTick(state, dt, engineOff) {
     state.crewTimer += dt;
     if (state.crewTimer >= CREW_TIME) {
       state.crew[hurt] = "ok";
+      state.crewHp[hurt] = 5;
       state.crewTimer = 0;
     }
   } else {
@@ -68,10 +95,19 @@ export function serviceTick(state, dt, engineOff) {
 
 // TEMPORARY: stands in for combat damage until the real damage model exists
 export function debugDamage(state) {
-  state.ammo = Math.max(0, state.ammo - 12);
+  let remove = Math.min(12, state.ammo);
+  for (const type of SHELL_CATEGORY_ORDER) {
+    const amount = Math.min(remove, state.ammoByType[type]);
+    state.ammoByType[type] -= amount;
+    remove -= amount;
+    if (remove <= 0) break;
+  }
+  state.ammo = SHELL_CATEGORY_ORDER.reduce((sum, type) => sum + state.ammoByType[type], 0);
   state.fuel = Math.max(0, state.fuel - 80);
   const healthy = CREW_ROLES.filter((r) => state.crew[r] === "ok");
   if (healthy.length) {
-    state.crew[healthy[Math.floor(Math.random() * healthy.length)]] = Math.random() < 0.5 ? "wounded" : "out";
+    const role = healthy[Math.floor(Math.random() * healthy.length)];
+    state.crewHp[role] = Math.random() < 0.5 ? 0 : 2;
+    state.crew[role] = state.crewHp[role] === 0 ? "out" : "wounded";
   }
 }

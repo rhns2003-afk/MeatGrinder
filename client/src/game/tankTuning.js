@@ -9,8 +9,6 @@ export const TIGER_TUNING = Object.freeze({
   hullTurnRate: 0.45, // radians per second
   turretTurnRate: 0.22, // radians per second, about 6 degrees per second
   turretTurnRateEngineOffMultiplier: 0.5,
-  aimingShellMuzzleSpeed: 50, // m/s estimate until actual shell physics are implemented
-  aimingGravity: 9.81, // m/s^2
   aimingGunMinElevation: -0.14, // radians
   aimingGunMaxElevation: 0.26, // radians
   aimingGunElevationRate: 0.35, // radians per second
@@ -20,4 +18,14 @@ export const TIGER_TUNING = Object.freeze({
   aimingBracketSlowScale: 1.0,
   aimingBracketMovingScale: 1.6,
   aimingBracketScaleResponse: 3.5, // higher values settle to each size faster
+  aimingSpreadStationary: 0.0017, // radians
+  aimingSpreadSlow: 0.012, // radians
+  aimingSpreadMoving: 0.045, // radians
+  baseReloadSeconds: 5.0,
+  barrelRecoilImpulse: 4.2, // metres per second added to the barrel's spring
+  barrelRecoilSpring: 110,
+  barrelRecoilDamping: 20,
+  hullRecoilImpulse: 0.55, // subtle visual-only body kick
+  hullRecoilSpring: 55,
+  hullRecoilDamping: 13,
 });
