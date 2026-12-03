@@ -28,6 +28,8 @@ export function createCombatState() {
     parts: Object.fromEntries(Object.keys(PART_NAMES).map((p) => [p, "ok"])),
     crew: Object.fromEntries(CREW_ROLES.map((r) => [r, "ok"])),
     crewHp: Object.fromEntries(CREW_ROLES.map((r) => [r, CREW_HP])),
+    crewReplacementTimers: { driver: 0, gunner: 0 },
+    crewReplaced: { driver: false, gunner: false },
     destroyed: false,
   };
 }
@@ -44,6 +46,12 @@ function killRandomCrew(unit, hit, rand, out) {
   const role = alive[Math.floor(rand() * alive.length)];
   unit.crew[role] = "out";
   unit.crewHp[role] = 0;
+  if (role === "driver" || role === "gunner") {
+    unit.crewReplacementTimers ??= { driver: 0, gunner: 0 };
+    unit.crewReplaced ??= { driver: false, gunner: false };
+    unit.crewReplacementTimers[role] = 10;
+    unit.crewReplaced[role] = false;
+  }
   out.effects.push(`${role.toUpperCase()} KILLED`);
 }
 
@@ -52,18 +60,16 @@ function damageRandomModules(unit, hit, rand, out) {
   const candidates = Object.entries(zoneTable).filter(([name]) => name in PART_NAMES);
   const maxWeight = Math.max(1, ...candidates.map(([, weight]) => weight));
   const chance = Math.max(0, Math.min(1, hit.moduleDamageChance ?? 0.36));
+  const ammoRackChance = Math.max(0, Math.min(1, hit.ammoDetonationChance ?? 1));
   for (const [name, weight] of candidates) {
-    const moduleChance = chance * Math.min(1, weight / maxWeight);
+    const moduleChance = chance * Math.min(1, weight / maxWeight) * (name === "ammoRack" ? ammoRackChance : 1);
     if (rand() >= moduleChance) continue;
     if (name === "ammoRack") {
-      const detonationChance = (unit.parts.ammoRack === "ok" ? 0.55 : 0.9) * (hit.ammoDetonationChance ?? 0.2);
-      if (rand() < detonationChance) {
-        unit.destroyed = true;
-        out.explosion = true;
-        out.effects.push("AMMO RACK DETONATED");
-      } else {
-        stepPart(unit, name, 1, out);
-      }
+      unit.destroyed = true;
+      if (Number.isFinite(unit.health)) unit.health = 0;
+      out.explosion = true;
+      out.effects.push("AMMO RACK DETONATED");
+      break;
     } else {
       stepPart(unit, name, rand() < 0.2 ? 2 : 1, out);
     }
@@ -80,7 +86,7 @@ function penetrate(unit, hit, rand, out) {
     if (unit.health <= 0) unit.destroyed = true;
   }
   damageRandomModules(unit, hit, rand, out);
-  killRandomCrew(unit, hit, rand, out);
+  if (!out.explosion) killRandomCrew(unit, hit, rand, out);
   const activeCrew = unit.activeCrewRoles ?? CREW_ROLES;
   if (activeCrew.length > 0 && activeCrew.every((role) => unit.crew[role] === "out")) unit.destroyed = true;
 }
@@ -203,7 +209,7 @@ export function capabilities(unit) {
     !dead &&
     disabledTracks < 2 &&
     p.engine !== "disabled" && p.transmission !== "disabled" &&
-    activeCrewRoles.includes("driver") && c.driver !== "out";
+    activeCrewRoles.includes("driver") && (c.driver !== "out" || unit.crewReplaced?.driver);
 
   let speedMul = 1;
   let turnMul = 1;
@@ -216,11 +222,11 @@ export function capabilities(unit) {
   if (c.driver === "wounded") speedMul *= 0.85;
 
   let turretMul = p.turretRing === "disabled" ? 0 : p.turretRing === "damaged" ? 0.35 : 1;
-  if (c.gunner === "out" || !activeCrewRoles.includes("gunner")) turretMul *= 0.5;
+  if (c.gunner === "out" || !activeCrewRoles.includes("gunner")) turretMul *= unit.crewReplaced?.gunner ? 0.5 : 0;
   if (dead) turretMul = 0;
 
   let reloadMul = p.gun === "damaged" ? 1.5 : 1;
-  reloadMul *= c.loader === "out" || !activeCrewRoles.includes("loader") ? 3 : c.loader === "wounded" ? 1.6 : 1;
+  reloadMul *= c.loader === "out" || !activeCrewRoles.includes("loader") ? 2 : c.loader === "wounded" ? 1.6 : 1;
 
   let spreadMul = p.gun === "damaged" ? 2 : 1;
   spreadMul *= c.gunner === "out" || !activeCrewRoles.includes("gunner") ? 4 : c.gunner === "wounded" ? 2 : 1;
@@ -228,9 +234,20 @@ export function capabilities(unit) {
   return {
     canDrive,
     canReverse: p.transmission === "ok",
-    canFire: !dead && p.gun !== "disabled",
+    canFire: !dead && p.gun !== "disabled" && activeCrewRoles.includes("gunner") && (c.gunner !== "out" || unit.crewReplaced?.gunner),
     speedMul, turnMul, turretMul, reloadMul, spreadMul,
   };
+}
+
+export function tickCrewRecovery(unit, dt) {
+  unit.crewReplacementTimers ??= { driver: 0, gunner: 0 };
+  unit.crewReplaced ??= { driver: false, gunner: false };
+  for (const role of ["driver", "gunner"]) {
+    const remaining = unit.crewReplacementTimers[role] ?? 0;
+    if (remaining <= 0 || unit.crew[role] !== "out") continue;
+    unit.crewReplacementTimers[role] = Math.max(0, remaining - dt);
+    if (unit.crewReplacementTimers[role] === 0) unit.crewReplaced[role] = true;
+  }
 }
 
 // Field repair: disabled -> damaged -> ok

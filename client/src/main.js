@@ -3,15 +3,16 @@ import { buildTiger } from "./shared/tankModel.js";
 import { loadSkins } from "./shared/skins.js";
 import { SmokeSystem } from "./shared/smoke.js";
 import { initModel, loadModel } from "./shared/modelData.js";
-import { loadMission, buildWorld, collide, tileAt } from "./game/mission.js";
-import { createTankState, stepFuel, serviceTick, repairTick, debugDamage, LIMITS } from "./game/tankState.js";
-import { capabilities, createCombatUnit, resolveHit } from "./game/damage.js";
+import { loadMission, normalizeMission, buildWorld, collide, tileAt } from "./game/mission.js";
+import { createTankState, stepFuel, serviceTick, repairTick, debugDamage, LIMITS, MACHINE_GUN_AMMO_CAPACITY } from "./game/tankState.js";
+import { capabilities, createCombatUnit, resolveHit, tickCrewRecovery } from "./game/damage.js";
 import { HULL_HALF_WIDTH, HULL_HALF_LENGTH, HULL_CENTER_OFFSET } from "./game/hull.js";
 import { TIGER_TUNING } from "./game/tankTuning.js";
 import { EngineAudio } from "./shared/engineAudio.js";
 import { ProjectileSystem } from "./game/projectiles.js";
 import { MACHINE_GUN_SHELL, PLAYER_AMMO_CAPACITY, PLAYER_SHELLS, SHELL_CATEGORY_ORDER } from "./game/shells.js";
 import { bindVehicleManager } from "./game/vehicleManager.js";
+import { MultiplayerClient } from "./game/multiplayer.js";
 
 const runtimeShells = Object.fromEntries(Object.entries(PLAYER_SHELLS).map(([id, shell]) => [id, { ...shell }]));
 const runtimeMachineGunShell = { ...MACHINE_GUN_SHELL };
@@ -165,7 +166,21 @@ function angleDiff(from, to) {
 
 async function main() {
   await initModel();
-  const mission = await loadMission("/missions/mission1.json");
+  const params = new URLSearchParams(window.location.search);
+  const requestedMap = params.get("map");
+  const savedMapId = requestedMap?.startsWith("saved-") ? requestedMap.slice("saved-".length) : null;
+  const mapId = ["mission1", "shooting-range", "open-field", "draft"].includes(requestedMap) || savedMapId ? requestedMap : "mission1";
+  const mode = params.get("mode") ?? "campaign";
+  const isMultiplayer = mode === "1v1" || mode === "2v2";
+  let multiplayer = null;
+  const savedMap = savedMapId
+    ? JSON.parse(localStorage.getItem("meatgrinder-saved-maps") ?? "[]").find((entry) => entry.id === savedMapId)?.mission
+    : null;
+  const mission = savedMapId
+    ? normalizeMission(savedMap)
+    : mapId === "draft"
+      ? normalizeMission(JSON.parse(localStorage.getItem("meatgrinder-map-draft") ?? "null"))
+      : await loadMission(`/missions/${mapId}.json`);
   const world = buildWorld(mission);
   scene.add(world.group);
   const skins = await loadSkins("tiger-p1");
@@ -224,26 +239,29 @@ async function main() {
   const hitReportText = document.getElementById("shell-hit-report-text");
   let hitReportTimer = 0;
   const wrecks = [];
-  function createWreckVisual(unit) {
+  const explosionEffects = [];
+  function createWreckVisual(unit, ammoExplosion = false) {
     if (unit.kind !== "vehicle" || (!unit.hasTracks && !unit.hasGun) || unit.wreckRoot) return;
     const wreck = tank.root.clone(true);
     wreck.visible = true;
     wreck.position.set(unit.position.x, unit.position.y ?? 0, unit.position.z);
     wreck.rotation.set(0, unit.heading ?? 0, 0.035);
     wreck.getObjectByName("tank-body")?.position.set(0, 0, 0);
+    const body = wreck.getObjectByName("tank-body");
+    if (body) body.rotation.z = -0.045;
     const turret = wreck.getObjectByName("tank-turret");
-    if (turret) turret.rotation.y += 0.22;
+    if (turret) turret.rotation.y += 0.42;
     const gun = wreck.getObjectByName("tank-gun");
-    if (gun) gun.rotation.x += 0.12;
+    if (gun) gun.rotation.x += 0.24;
     wreck.traverse((object) => {
       if (object.name === "player-hitbox-debug") object.visible = false;
       if (!object.isMesh) return;
       const charMaterial = (material) => {
         const copy = material.clone();
-        if (copy.color) copy.color.lerp(new THREE.Color(0x241e18), 0.58);
+        if (copy.color) copy.color.lerp(new THREE.Color(0x17140f), 0.72);
         if (copy.emissive) {
           copy.emissive.setHex(0x32190c);
-          copy.emissiveIntensity = 0.35;
+          copy.emissiveIntensity = 0.5;
         }
         return copy;
       };
@@ -253,15 +271,52 @@ async function main() {
       object.castShadow = false;
     });
     scene.add(wreck);
+    // Jagged burnt armor plates and a displaced track make wrecks read as destroyed.
+    const wreckMetal = new THREE.MeshLambertMaterial({ color: 0x27251e, emissive: 0x180d06 });
+    for (const [x, y, z, sx, sy, sz, rz] of [
+      [-1.15, 0.82, 0.45, 0.72, 0.12, 0.45, -0.32],
+      [0.82, 1.2, -1.15, 0.8, 0.1, 0.38, 0.4],
+      [-1.62, 0.36, -0.2, 0.5, 0.18, 2.2, 0.08],
+      [1.62, 0.33, 0.35, 0.48, 0.18, 1.8, -0.12],
+    ]) {
+      const plate = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), wreckMetal.clone());
+      plate.position.set(x, y, z); plate.rotation.z = rz; wreck.add(plate);
+    }
+    const fire = new THREE.Group();
+    const flames = [];
+    for (const [x, z, scale] of [[-0.55, -0.7, 0.72], [0.45, -0.45, 0.58], [0.05, 0.8, 0.48]]) {
+      const flame = new THREE.Mesh(new THREE.ConeGeometry(0.32, 1.35, 5), new THREE.MeshBasicMaterial({ color: 0xff6a18, transparent: true, opacity: 0.82, depthWrite: false }));
+      flame.position.set(x, 1.05, z); flame.scale.setScalar(scale); fire.add(flame); flames.push(flame);
+      const core = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.85, 5), new THREE.MeshBasicMaterial({ color: 0xffd05a, transparent: true, opacity: 0.9, depthWrite: false }));
+      core.position.set(x, 0.86, z); core.scale.setScalar(scale * 0.72); fire.add(core); flames.push(core);
+    }
+    wreck.add(fire);
     unit.wreckRoot = wreck;
     unit.visualRoot && (unit.visualRoot.visible = false);
-    wrecks.push({ root: wreck, smokeTimer: 0 });
+    wrecks.push({ root: wreck, fire, flames, smokeTimer: 0, age: 0 });
+    if (ammoExplosion) {
+      const origin = new THREE.Vector3(unit.position.x, 1.1, unit.position.z);
+      const flashMaterial = new THREE.MeshBasicMaterial({ color: 0xff8a28, transparent: true, opacity: 0.95, depthWrite: false, toneMapped: false });
+      const flash = new THREE.Mesh(new THREE.SphereGeometry(1, 8, 6), flashMaterial);
+      flash.position.copy(origin); scene.add(flash);
+      explosionEffects.push({ mesh: flash, material: flashMaterial, age: 0, life: 1.05, debris: [] });
+      for (let i = 0; i < 18; i++) {
+        const size = 0.18 + Math.random() * 0.44;
+        const material = new THREE.MeshLambertMaterial({ color: Math.random() < 0.55 ? 0x29251d : 0x8c3920, emissive: 0x311408 });
+        const shard = new THREE.Mesh(new THREE.BoxGeometry(size, size * (0.5 + Math.random()), size), material);
+        shard.position.copy(origin).add(new THREE.Vector3((Math.random() - 0.5) * 2.4, Math.random() * 1.8, (Math.random() - 0.5) * 2.4));
+        scene.add(shard);
+        explosionEffects[explosionEffects.length - 1].debris.push({ mesh: shard, velocity: new THREE.Vector3((Math.random() - 0.5) * 11, 5 + Math.random() * 10, (Math.random() - 0.5) * 11), spin: (Math.random() - 0.5) * 9 });
+      }
+      for (let i = 0; i < 42; i++) smoke.emit(origin, { vel: new THREE.Vector3((Math.random() - 0.5) * 5, 1.5 + Math.random() * 5, (Math.random() - 0.5) * 5), size0: 0.24, size1: 2.8 + Math.random() * 2, life: 1.8 + Math.random(), alpha: 0.86, shade: 0.12 });
+      engineAudio.playAmmoExplosion();
+    }
   }
   const projectileSystem = new ProjectileSystem(scene, world.group, ({ position, shell, hitResults }) => {
     engineAudio.playShellImpact(shell);
     for (const { target, result } of hitResults) {
       if (!result.destroyed) continue;
-      createWreckVisual(target);
+      createWreckVisual(target, result.explosion === true);
       if (target === state) tank.root.visible = false;
     }
     const report = [`Shell: ${shell.name ?? shell.category} | penetration ${shell.penetration}`];
@@ -303,6 +358,7 @@ async function main() {
     }
   });
   const testTargets = [];
+  const enemyTanks = [];
   const testForward = new THREE.Vector3(Math.sin(spawn.heading ?? 0), 0, Math.cos(spawn.heading ?? 0));
   const testRight = new THREE.Vector3(Math.cos(spawn.heading ?? 0), 0, -Math.sin(spawn.heading ?? 0));
   const makeTargetPosition = (forward, right) => new THREE.Vector3(spawn.x, 0, spawn.z)
@@ -318,21 +374,44 @@ async function main() {
     lines.visible = hitbox.visible;
     return lines;
   };
-  const addTankTarget = ({ id, name, forward, right, openTop = false }) => {
-    const position = makeTargetPosition(forward, right);
-    const heading = (spawn.heading ?? 0) + Math.PI;
+  const addTankTarget = ({ id, name, forward, right, x, z, openTop = false, team = "red", unitSpec = null }) => {
+    const position = Number.isFinite(x) && Number.isFinite(z)
+      ? new THREE.Vector3(x, 0, z)
+      : makeTargetPosition(forward, right);
+    const heading = unitSpec?.heading ?? ((spawn.heading ?? 0) + Math.PI);
     const target = createCombatUnit({
       id, position, heading, openTop,
-      armor: openTop ? { front: 4, side: 3, rear: 2, top: 1 } : undefined,
-      turretArmor: openTop ? { front: 2, side: 2, rear: 2, top: 0 } : undefined,
+      armor: unitSpec?.armor ?? (openTop ? { front: 4, side: 3, rear: 2, top: 1 } : undefined),
+      turretArmor: unitSpec?.turretArmor ?? (openTop ? { front: 2, side: 2, rear: 2, top: 0 } : undefined),
+      maxHealth: unitSpec?.maxHealth,
       crewRoles: openTop ? ["driver", "gunner", "loader", "commander"] : ["driver", "radio", "gunner", "loader", "commander"],
       crewRoleOptions: openTop ? ["driver", "gunner", "loader", "commander"] : ["driver", "radio", "gunner", "loader", "commander"],
       vehicleClass: openTop ? "openTop" : "armored",
     });
     target.name = name;
-    const root = new THREE.Group();
+    const root = openTop ? new THREE.Group() : tank.root.clone(true);
+    root.traverse((object) => {
+      if (object.name === "player-hitbox-debug") object.visible = false;
+    });
     root.position.copy(position);
     root.rotation.y = heading;
+    if (!openTop) {
+      const enemyTurret = root.getObjectByName("tank-turret");
+      const enemyGun = root.getObjectByName("tank-gun");
+      const enemyMuzzle = new THREE.Object3D();
+      enemyMuzzle.position.set(0, 0, 4.9);
+      root.getObjectByName("tank-gun-recoil")?.add(enemyMuzzle);
+      target.team = team;
+      target.aiShell = unitSpec?.shell
+        ? { ...runtimeShells[unitSpec.shell.category ?? "APHE"], ...unitSpec.shell }
+        : runtimeShells.APHE;
+      target.aiTurret = enemyTurret;
+      target.aiGun = enemyGun;
+      target.aiMuzzle = enemyMuzzle;
+      target.aiCooldown = 2 + Math.random() * 2;
+      if (team === "red") enemyTanks.push(target);
+    }
+    if (openTop) {
     const hull = new THREE.Mesh(new THREE.BoxGeometry(2.7, 1.35, 5.6), new THREE.MeshLambertMaterial({ color: openTop ? 0x76634b : 0x667258 }));
     hull.position.set(0, 0.75, -0.6);
     root.add(hull);
@@ -355,6 +434,7 @@ async function main() {
     const marker = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.35, 0.65), new THREE.MeshLambertMaterial({ color: 0xb34e3d }));
     marker.position.set(0, 2.25, -0.55);
     root.add(marker);
+    }
     const debugHitbox = makeDebugHitbox(target, openTop ? 0xffd34e : 0x43e9ff);
     root.add(debugHitbox);
     target.visualRoot = root;
@@ -364,6 +444,55 @@ async function main() {
     projectileSystem.addTarget(target);
     testTargets.push(target);
   };
+  const remotePlayers = new Map();
+  function upsertRemotePlayer(playerData, ammoExplosion = false) {
+    if (playerData.id === multiplayer?.playerId) return;
+    let remote = remotePlayers.get(playerData.id);
+    if (!remote) {
+      const position = new THREE.Vector3(playerData.x, 0, playerData.z);
+      remote = createCombatUnit({ id: playerData.id, position, heading: playerData.heading, maxHealth: playerData.maxHealth ?? 10 });
+      remote.name = playerData.nickname || "Player";
+      remote.team = playerData.team;
+      remote.remotePlayerId = playerData.id;
+      remote.networkTarget = { position: position.clone(), heading: playerData.heading, turretYaw: playerData.turretYaw ?? 0, gunPitch: playerData.gunPitch ?? 0 };
+      const root = tank.root.clone(true);
+      root.position.copy(position); root.rotation.y = playerData.heading;
+      root.traverse((object) => { if (object.name === "player-hitbox-debug") object.visible = false; });
+      remote.aiTurret = root.getObjectByName("tank-turret");
+      remote.aiGun = root.getObjectByName("tank-gun");
+      remote.aiMuzzle = root.getObjectByName("tank-gun-recoil");
+      remote.visualRoot = root;
+      remote.debugHitbox = makeDebugHitbox(remote, playerData.team === "red" ? 0xff6262 : 0x55aaff);
+      root.add(remote.debugHitbox);
+      scene.add(root); projectileSystem.addTarget(remote); testTargets.push(remote);
+      remotePlayers.set(playerData.id, remote);
+    }
+    const target = remote.networkTarget;
+    target.position.set(playerData.x, 0, playerData.z);
+    target.heading = playerData.heading;
+    target.turretYaw = playerData.turretYaw ?? 0;
+    target.gunPitch = playerData.gunPitch ?? 0;
+    remote.nickname = playerData.nickname;
+    remote.team = playerData.team;
+    remote.health = playerData.health ?? remote.health;
+    remote.maxHealth = playerData.maxHealth ?? remote.maxHealth;
+    remote.ammoByType = { ...remote.ammoByType, ...(playerData.ammoByType ?? {}) };
+    remote.machineGunAmmo = playerData.machineGunAmmo ?? remote.machineGunAmmo;
+    remote.parts = { ...remote.parts, ...(playerData.parts ?? {}) };
+    remote.crew = { ...remote.crew, ...(playerData.crew ?? {}) };
+    remote.crewHp = { ...remote.crewHp, ...(playerData.crewHp ?? {}) };
+    remote.destroyed = !!playerData.destroyed;
+    if (remote.destroyed) createWreckVisual(remote, ammoExplosion);
+  }
+  function removeRemotePlayer(playerId) {
+    const remote = remotePlayers.get(playerId);
+    if (!remote) return;
+    scene.remove(remote.visualRoot);
+    if (remote.wreckRoot) scene.remove(remote.wreckRoot);
+    projectileSystem.targets.delete(remote);
+    const index = testTargets.indexOf(remote); if (index >= 0) testTargets.splice(index, 1);
+    remotePlayers.delete(playerId);
+  }
   const addInfantryTarget = (index, forward, right) => {
     const position = makeTargetPosition(forward, right);
     const target = createCombatUnit({
@@ -392,7 +521,16 @@ async function main() {
     projectileSystem.addTarget(target);
     testTargets.push(target);
   };
-  addTankTarget({ id: "test-armored-tank", name: "Armored test tank", forward: 17, right: -2.5 });
+  if (mission.units.length) {
+    mission.units.forEach((unitSpec, index) => addTankTarget({
+      id: unitSpec.id ?? `map-unit-${index + 1}`,
+      name: unitSpec.name ?? (unitSpec.type === "activeTank" ? `Active Tiger ${index + 1}` : `Dummy Tiger ${index + 1}`),
+      x: unitSpec.x, z: unitSpec.z, forward: unitSpec.forward, right: unitSpec.right,
+      team: unitSpec.type === "activeTank" ? "red" : "neutral", unitSpec,
+    }));
+  }
+  if (mapId === "shooting-range" || mode === "range") {
+  if (!mission.units.length) addTankTarget({ id: "test-armored-tank", name: "Armored test tank", forward: 17, right: -2.5 });
   addTankTarget({ id: "test-open-top", name: "Open-top test vehicle", forward: 25, right: 3.5, openTop: true });
   const truckPosition = makeTargetPosition(20, 0);
   const truckTarget = createCombatUnit({
@@ -430,6 +568,7 @@ async function main() {
   addInfantryTarget(1, 13, 5.2);
   addInfantryTarget(2, 15, 6.6);
   addInfantryTarget(3, 17, 8);
+  }
   const engineLabel = document.getElementById("engine");
 
   let heading = spawn.heading ?? 0;
@@ -438,6 +577,7 @@ async function main() {
   state.id = "player-tiger";
   state.name = "Tiger H1";
   state.kind = "vehicle";
+  state.team = "blue";
   state.position = tank.root.position;
   state.heading = heading;
   projectileSystem.addTarget(state);
@@ -450,6 +590,116 @@ async function main() {
     shells: runtimeShellManager,
   });
   const status = document.getElementById("status");
+  const combatHud = {
+    hpCurrent: document.getElementById("combat-hp-current"),
+    hpMaximum: document.getElementById("combat-hp-maximum"),
+    hpFill: document.getElementById("combat-hp-fill"),
+    alerts: document.getElementById("combat-alerts"),
+    mgAmmo: document.getElementById("mg-ammo"),
+    reloadLabel: document.getElementById("reload-label"),
+    reloadFill: document.getElementById("reload-fill"),
+    chamber: document.getElementById("chamber-status"),
+    shellCards: [...document.querySelectorAll("[data-weapon-shell]")],
+    shellAmmo: Object.fromEntries([...document.querySelectorAll("[data-shell-ammo]")]
+      .map((element) => [element.dataset.shellAmmo, element])),
+  };
+  const multiplayerPanel = document.getElementById("multiplayer-panel");
+  const multiplayerStatus = document.getElementById("multiplayer-status");
+  const multiplayerRoster = document.getElementById("multiplayer-roster");
+  let networkInitialized = false;
+  function applyNetworkPlayers(players, roomStatus = "waiting") {
+    const present = new Set(players.map((player) => player.id));
+    for (const player of players) {
+      if (player.id === multiplayer?.playerId) {
+        state.team = player.team; state.health = player.health; state.destroyed = player.destroyed;
+        state.parts = { ...state.parts, ...(player.parts ?? {}) };
+        state.crew = { ...state.crew, ...(player.crew ?? {}) };
+        state.crewHp = { ...state.crewHp, ...(player.crewHp ?? {}) };
+        state.crewReplacementTimers = { ...state.crewReplacementTimers, ...(player.crewReplacementTimers ?? {}) };
+        state.crewReplaced = { ...state.crewReplaced, ...(player.crewReplaced ?? {}) };
+        state.ammoByType = { ...state.ammoByType, ...(player.ammoByType ?? {}) };
+        state.ammo = Object.values(state.ammoByType).reduce((sum, count) => sum + count, 0);
+        state.machineGunAmmo = player.machineGunAmmo ?? state.machineGunAmmo;
+        if (Number.isFinite(player.reloadRemaining)) reloadRemaining = Math.max(0, player.reloadRemaining / 1000);
+        const serverPosition = new THREE.Vector3(player.x, 0, player.z);
+        if (!networkInitialized) tank.root.position.copy(serverPosition);
+        else tank.root.position.lerp(serverPosition, 0.22);
+        heading += angleDiff(heading, player.heading) * 0.22;
+        speed = player.speed ?? speed;
+        tank.turret.rotation.y = player.turretYaw ?? tank.turret.rotation.y;
+        tank.gun.rotation.x = player.gunPitch ?? tank.gun.rotation.x;
+        state.position = tank.root.position; state.heading = heading;
+        if (state.destroyed) tank.root.visible = false;
+        networkInitialized = true;
+      } else upsertRemotePlayer(player);
+    }
+    for (const id of remotePlayers.keys()) if (!present.has(id)) removeRemotePlayer(id);
+    const roster = players.map((player) => `${player.team.toUpperCase()} · ${player.nickname}${player.id === multiplayer?.playerId ? " (you)" : ""}`).join("   |   ");
+    multiplayerRoster.textContent = roster || "Waiting for players…";
+    const needed = (mode === "1v1" ? 2 : 4) - players.length;
+    multiplayerStatus.textContent = roomStatus === "started"
+      ? `MATCH LIVE · ${multiplayer?.roomCode ?? ""}`
+      : `ROOM ${multiplayer?.roomCode ?? "…"} · WAITING FOR ${needed} PLAYER${needed === 1 ? "" : "S"}`;
+  }
+  if (isMultiplayer) {
+    multiplayerPanel.hidden = false;
+    const serverUrl = params.get("server") || (location.hostname === "localhost"
+      ? "ws://localhost:2567/multiplayer"
+      : `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/multiplayer`);
+    multiplayer = new MultiplayerClient({ url: serverUrl, onEvent: (message) => {
+      if (message.type === "joined") {
+        state.id = message.playerId; state.name = message.nickname; state.team = message.team;
+        multiplayerPanel.hidden = false;
+        applyNetworkPlayers(message.players, message.status);
+      } else if (message.type === "state") applyNetworkPlayers(message.players ?? [], message.status);
+      else if (message.type === "match-started") multiplayerStatus.textContent = `MATCH LIVE · ${message.roomCode}`;
+      else if (message.type === "hit") {
+        const hitPlayer = message.player;
+        if (hitPlayer.id === multiplayer.playerId) {
+          state.health = hitPlayer.health; state.destroyed = hitPlayer.destroyed;
+          state.parts = { ...state.parts, ...(hitPlayer.parts ?? {}) };
+          state.crew = { ...state.crew, ...(hitPlayer.crew ?? {}) };
+          state.crewHp = { ...state.crewHp, ...(hitPlayer.crewHp ?? {}) };
+          state.crewReplacementTimers = { ...state.crewReplacementTimers, ...(hitPlayer.crewReplacementTimers ?? {}) };
+          state.crewReplaced = { ...state.crewReplaced, ...(hitPlayer.crewReplaced ?? {}) };
+          if (state.destroyed) { createWreckVisual(state, message.result.explosion === true); tank.root.visible = false; }
+        } else {
+          upsertRemotePlayer(hitPlayer, message.result.explosion === true);
+          const remote = remotePlayers.get(hitPlayer.id); if (remote) remote.lastHit = message.result;
+        }
+        const shell = message.category === "MG" ? runtimeMachineGunShell : runtimeShells[message.category];
+        if (shell) engineAudio.playShellImpact(shell);
+        hitReportText.textContent = `${hitPlayer.nickname}: ${message.result.result.toUpperCase().replaceAll("-", " ")}\n${(message.result.effects ?? []).join(", ") || "No module or HP damage"}`;
+        hitReportPanel.hidden = false; hitReportTimer = 5;
+      }
+      else if (message.type === "shot" && message.shooterId !== multiplayer.playerId) {
+        const shooter = remotePlayers.get(message.shooterId);
+        if (!shooter) return;
+        const shell = message.category === "MG" ? runtimeMachineGunShell : runtimeShells[message.category];
+        if (shell) {
+          projectileSystem.fire({
+            origin: new THREE.Vector3(message.origin.x, message.origin.y, message.origin.z),
+            direction: new THREE.Vector3(message.direction.x, message.direction.y, message.direction.z),
+            shell, shooter, spreadRadians: message.spreadRadians ?? 0, visualOnly: true,
+          });
+          engineAudio.playShellShot(shell);
+        }
+      } else if (message.type === "error") multiplayerStatus.textContent = message.message;
+      else if (message.type === "disconnected") multiplayerStatus.textContent = "Disconnected from match server.";
+    } });
+    document.getElementById("multiplayer-menu").addEventListener("click", () => multiplayer?.leave());
+    multiplayer.connect({
+      mode, map: mapId, nickname: params.get("nickname") ?? localStorage.getItem("meatgrinder-nickname") ?? "Player",
+      team: params.get("team") ?? localStorage.getItem("meatgrinder-team") ?? "auto",
+      roomCode: params.get("room") ?? "",
+    }).catch((error) => {
+      multiplayerStatus.textContent = `${error.message} Start the server with npm run dev in the server folder.`;
+      multiplayerRoster.textContent = "No bots will be spawned for 1v1 or 2v2.";
+    });
+  }
+  let previousAlertText = "";
+  let reloadDuration = 0;
+  let loaderWasOut = false;
   let complete = false;
 
   // Engine state
@@ -458,6 +708,8 @@ async function main() {
   const STARTUP_TIME = 1.2;
   let aiming = false;
   let selectedShellCategory = "APHE";
+  let loadedShellCategory = "APHE";
+  let reloadShellCategory = null;
   let reloadRemaining = 0;
   const machineGunTimers = { coax: 0, hull: 0 };
   let barrelRecoil = 0, barrelRecoilVelocity = 0;
@@ -472,6 +724,24 @@ async function main() {
   let displayedFocusProgress = 0;
   let focusAimStage = 0;
   let focusAimComponent = null;
+
+  function selectShellCategory(category) {
+    if (!runtimeShells[category] || selectedShellCategory === category) return;
+    selectedShellCategory = category;
+    if (reloadRemaining > 0) {
+      reloadShellCategory = category;
+      reloadDuration = TIGER_TUNING.baseReloadSeconds * capabilities(state).reloadMul;
+      reloadRemaining = reloadDuration;
+    } else if (!loadedShellCategory && state.ammoByType[category] > 0) {
+      reloadShellCategory = category;
+      reloadDuration = TIGER_TUNING.baseReloadSeconds * capabilities(state).reloadMul;
+      reloadRemaining = reloadDuration;
+    }
+  }
+
+  function aimedShellCategory() {
+    return loadedShellCategory ?? reloadShellCategory ?? selectedShellCategory;
+  }
 
   function makePixelMark(pattern, color) {
     const group = new THREE.Group();
@@ -544,8 +814,12 @@ async function main() {
   });
   window.addEventListener("keydown", (e) => {
     if (e.repeat) return;
+    if (e.code === "KeyF") {
+      e.preventDefault();
+      fireSelectedShell();
+    }
     const shellIndex = { Digit1: 0, Digit2: 1, Digit3: 2 }[e.code];
-    if (shellIndex !== undefined) selectedShellCategory = SHELL_CATEGORY_ORDER[shellIndex];
+    if (shellIndex !== undefined) selectShellCategory(SHELL_CATEGORY_ORDER[shellIndex]);
     if (e.code === "KeyK") {
       // Temporary combat hook: press K to simulate a frontal hit while combat is built.
       debugDamage(state);
@@ -588,8 +862,9 @@ async function main() {
     const wantedYaw = Math.atan2(aimPoint.x - tank.root.position.x, aimPoint.z - tank.root.position.z);
     const yawError = angleDiff(heading + tank.turret.rotation.y, wantedYaw);
     const range = Math.hypot(aimPoint.x - muzzleWorld.x, aimPoint.z - muzzleWorld.z);
-    const muzzleSpeed = runtimeShells[selectedShellCategory].muzzleVelocity;
-    const gravity = runtimeShells[selectedShellCategory].gravity;
+    const aimingShell = runtimeShells[aimedShellCategory()];
+    const muzzleSpeed = aimingShell.muzzleVelocity;
+    const gravity = aimingShell.gravity;
     const height = aimPoint.y - muzzleWorld.y;
     const speedSquared = muzzleSpeed * muzzleSpeed;
     const discriminant = speedSquared * speedSquared - gravity * (gravity * range * range + 2 * height * speedSquared);
@@ -605,10 +880,11 @@ async function main() {
 
   function fireSelectedShell() {
     const abilities = capabilities(state);
-    if (!aiming || !abilities.canFire || reloadRemaining > 0) return;
-    if (state.ammoByType[selectedShellCategory] < 1) return;
-    const baseShell = runtimeShells[selectedShellCategory];
-    let focusedShell = selectedShellCategory === "APHE"
+    if (!aiming || !abilities.canFire || reloadRemaining > 0 || (multiplayer && !multiplayer.started)) return;
+    const firedCategory = loadedShellCategory;
+    if (!firedCategory || state.ammoByType[firedCategory] < 1) return;
+    const baseShell = runtimeShells[firedCategory];
+    let focusedShell = firedCategory === "APHE"
       ? {
         ...baseShell,
         postPenDamage: THREE.MathUtils.lerp(
@@ -617,7 +893,7 @@ async function main() {
           focusProgress,
         ),
       }
-      : selectedShellCategory === "APCR"
+      : firedCategory === "APCR"
         ? {
           ...baseShell,
           postPenDamage: THREE.MathUtils.lerp(
@@ -650,37 +926,86 @@ async function main() {
     tank.root.updateMatrixWorld(true);
     muzzle.getWorldPosition(muzzleWorld);
     tank.gun.getWorldDirection(shellDirection);
-    projectileSystem.fire({
+    const firedDirection = projectileSystem.fire({
       origin: muzzleWorld,
       direction: shellDirection,
       shell: focusedShell,
       shooter: state,
       spreadRadians: spreadForSpeed(Math.abs(speed)) * abilities.spreadMul * focusSpreadMultiplier,
+      visualOnly: !!multiplayer,
     });
+    if (multiplayer) multiplayer.sendShot(firedCategory, muzzleWorld, firedDirection, 0, focusedShell.postPenDamage);
     engineAudio.playShellShot(baseShell);
     barrelRecoilVelocity += TIGER_TUNING.barrelRecoilImpulse;
     hullRecoilVelocity += TIGER_TUNING.hullRecoilImpulse;
-    state.ammoByType[selectedShellCategory] -= 1;
+    state.ammoByType[firedCategory] -= 1;
     state.ammo -= 1;
-    reloadRemaining = TIGER_TUNING.baseReloadSeconds * abilities.reloadMul;
+    loadedShellCategory = null;
+    reloadShellCategory = selectedShellCategory;
+    reloadDuration = TIGER_TUNING.baseReloadSeconds * abilities.reloadMul;
+    reloadRemaining = reloadDuration;
   }
 
   function fireMachineGun(kind, mount, rate, spread) {
-    if (machineGunTimers[kind] > 0) return;
+    if (machineGunTimers[kind] > 0 || state.machineGunAmmo < 1 || (multiplayer && !multiplayer.started)) return;
     tank.root.updateMatrixWorld(true);
     mount.muzzle.getWorldPosition(muzzleWorld);
     mount.muzzle.getWorldDirection(shellDirection);
-    projectileSystem.fire({
+    const firedDirection = projectileSystem.fire({
       origin: muzzleWorld, direction: shellDirection,
-      shell: runtimeMachineGunShell, shooter: state, spreadRadians: spread,
+      shell: runtimeMachineGunShell, shooter: state, spreadRadians: spread, visualOnly: !!multiplayer,
     });
+    if (multiplayer) multiplayer.sendShot("MG", muzzleWorld, firedDirection, 0);
     engineAudio.playMachineGunShot();
+    state.machineGunAmmo = Math.max(0, state.machineGunAmmo - 1);
     machineGunTimers[kind] = 1 / rate;
   }
 
   function frame() {
     const dt = Math.min(clock.getDelta(), 0.05);
+    tickCrewRecovery(state, dt);
+    for (const target of testTargets) tickCrewRecovery(target, dt);
+    if (state.crew.loader === "out" && !loaderWasOut) {
+      loaderWasOut = true;
+      if (reloadRemaining > 0) { reloadRemaining += reloadDuration; reloadDuration *= 2; }
+    } else if (state.crew.loader !== "out") loaderWasOut = false;
+    for (const remote of remotePlayers.values()) {
+      const blend = 1 - Math.exp(-12 * dt);
+      remote.visualRoot.position.lerp(remote.networkTarget.position, blend);
+      remote.visualRoot.rotation.y += angleDiff(remote.visualRoot.rotation.y, remote.networkTarget.heading) * blend;
+      remote.position.copy(remote.visualRoot.position);
+      remote.heading = remote.visualRoot.rotation.y;
+      if (remote.aiTurret) remote.aiTurret.rotation.y += angleDiff(remote.aiTurret.rotation.y, remote.networkTarget.turretYaw) * blend;
+      if (remote.aiGun) remote.aiGun.rotation.x += (remote.networkTarget.gunPitch - remote.aiGun.rotation.x) * blend;
+    }
+    for (const enemy of enemyTanks) {
+      if (enemy.destroyed || !enemy.aiTurret || !enemy.aiGun) continue;
+      const enemyAbilities = capabilities(enemy);
+      const dx = tank.root.position.x - enemy.position.x;
+      const dz = tank.root.position.z - enemy.position.z;
+      const distance = Math.max(1, Math.hypot(dx, dz));
+      const wantedYaw = Math.atan2(dx, dz);
+      const localYaw = angleDiff(enemy.heading, wantedYaw);
+      enemy.aiTurret.rotation.y += THREE.MathUtils.clamp(angleDiff(enemy.aiTurret.rotation.y, localYaw), -0.42 * dt, 0.42 * dt);
+      const elevation = Math.atan2(1.0 - 2.05, distance);
+      enemy.aiGun.rotation.x += THREE.MathUtils.clamp(-elevation - enemy.aiGun.rotation.x, -0.18 * dt, 0.18 * dt);
+      enemy.aiCooldown -= dt;
+      if (enemy.aiCooldown <= 0 && enemyAbilities.canFire && Math.abs(angleDiff(enemy.heading + enemy.aiTurret.rotation.y, wantedYaw)) < 0.12) {
+        enemy.visualRoot.updateMatrixWorld(true);
+        const origin = enemy.aiMuzzle.getWorldPosition(new THREE.Vector3());
+        const direction = enemy.aiGun.getWorldDirection(new THREE.Vector3());
+        projectileSystem.fire({ origin, direction, shell: enemy.aiShell ?? runtimeShells.APHE, shooter: enemy, spreadRadians: 0.018 * enemyAbilities.spreadMul });
+        enemy.aiCooldown = (4.5 + Math.random() * 2.5) * enemyAbilities.reloadMul;
+      }
+    }
+    const wasReloading = reloadRemaining > 0;
     reloadRemaining = Math.max(0, reloadRemaining - dt);
+    if (wasReloading && reloadRemaining === 0) {
+      loadedShellCategory = reloadShellCategory && state.ammoByType[reloadShellCategory] > 0
+        ? reloadShellCategory
+        : null;
+      reloadShellCategory = null;
+    }
     hitReportTimer = Math.max(0, hitReportTimer - dt);
     if (hitReportTimer === 0) hitReportPanel.hidden = true;
     machineGunTimers.coax = Math.max(0, machineGunTimers.coax - dt);
@@ -698,8 +1023,9 @@ async function main() {
     }
 
     // Drive (only while the engine is running)
-    const throttle = running ? (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0) : 0;
-    const steer = running ? (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0) : 0;
+    const networkCanControl = !multiplayer || multiplayer.started;
+    const throttle = running && networkCanControl ? (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0) : 0;
+    const steer = running && networkCanControl ? (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0) : 0;
     const terrain = 1; // YOUR TURN: the speed multiplier of the tile under the tank
     const speedLimit = throttle < 0 ? TIGER_TUNING.reverseTopSpeed : TIGER_TUNING.forwardTopSpeed;
     const targetSpeed = abilities.canDrive && (throttle >= 0 || abilities.canReverse)
@@ -803,14 +1129,14 @@ async function main() {
       focusAimStage = 0;
       focusAimComponent = null;
     }
-    if (focusTarget && selectedShellCategory !== "HE" && focusProgress > 0) {
+    if (focusTarget && aimedShellCategory() !== "HE" && focusProgress > 0) {
       const dx = tank.root.position.x - focusTarget.position.x;
       const dz = tank.root.position.z - focusTarget.position.z;
       const localX = dx * Math.cos(focusTarget.heading ?? 0) - dz * Math.sin(focusTarget.heading ?? 0);
       const localZ = dx * Math.sin(focusTarget.heading ?? 0) + dz * Math.cos(focusTarget.heading ?? 0);
       const face = Math.abs(localX) > Math.abs(localZ) ? "side" : localZ >= 0 ? "front" : "rear";
       const armor = focusTarget.armor?.[face] ?? Infinity;
-      const cannotPenetrate = runtimeShells[selectedShellCategory].penetration < armor;
+      const cannotPenetrate = runtimeShells[aimedShellCategory()].penetration < armor;
       if (!cannotPenetrate) {
         // Keep the aim point in the hull so penetrating shots can reach crew
         // and hull modules such as the ammo rack.
@@ -829,7 +1155,7 @@ async function main() {
           ? { zone: "track", side: Math.random() < 0.5 ? -1 : 1 }
           : null;
       }
-    } else if (selectedShellCategory === "HE") {
+    } else if (aimedShellCategory() === "HE") {
       focusAimStage = 0;
       focusAimComponent = null;
     }
@@ -880,8 +1206,9 @@ async function main() {
       tank.root.updateMatrixWorld(true);
       muzzle.getWorldPosition(muzzleWorld);
       const range = Math.hypot(aimPoint.x - muzzleWorld.x, aimPoint.z - muzzleWorld.z);
-      const muzzleSpeed = runtimeShells[selectedShellCategory].muzzleVelocity;
-      const gravity = runtimeShells[selectedShellCategory].gravity;
+      const aimingShell = runtimeShells[aimedShellCategory()];
+      const muzzleSpeed = aimingShell.muzzleVelocity;
+      const gravity = aimingShell.gravity;
       const height = aimPoint.y - muzzleWorld.y;
       const speedSquared = muzzleSpeed * muzzleSpeed;
       const discriminant = speedSquared * speedSquared - gravity * (gravity * range * range + 2 * height * speedSquared);
@@ -963,15 +1290,38 @@ async function main() {
     projectileSystem.update(dt);
     for (const target of testTargets) target.visualRoot.visible = !target.destroyed;
     for (const wreckRecord of wrecks) {
-      wreckRecord.smokeTimer += dt;
-      if (wreckRecord.smokeTimer < 0.22) continue;
-      wreckRecord.smokeTimer = 0;
-      wreckRecord.root.updateMatrixWorld(true);
-      const smokeOrigin = new THREE.Vector3(0, 1.5, -0.4).applyMatrix4(wreckRecord.root.matrixWorld);
-      smoke.emit(smokeOrigin, {
-        vel: new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.65 + Math.random() * 0.4, (Math.random() - 0.5) * 0.5),
-        size0: 0.2, size1: 1.6, life: 2.2, alpha: 0.45, shade: 0.18,
+      wreckRecord.age += dt;
+      wreckRecord.flames.forEach((flame, index) => {
+        const flicker = 0.86 + Math.sin(wreckRecord.age * 17 + index * 2.1) * 0.14 + Math.random() * 0.08;
+        flame.scale.y = flicker;
+        flame.material.opacity = 0.68 + Math.random() * 0.25;
       });
+      wreckRecord.smokeTimer += dt;
+      if (wreckRecord.smokeTimer >= 0.22) {
+        wreckRecord.smokeTimer = 0;
+        wreckRecord.root.updateMatrixWorld(true);
+        const smokeOrigin = new THREE.Vector3(0, 1.5, -0.4).applyMatrix4(wreckRecord.root.matrixWorld);
+        smoke.emit(smokeOrigin, {
+          vel: new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.65 + Math.random() * 0.4, (Math.random() - 0.5) * 0.5),
+          size0: 0.2, size1: 1.6, life: 2.2, alpha: 0.45, shade: 0.18,
+        });
+      }
+    }
+    for (let i = explosionEffects.length - 1; i >= 0; i--) {
+      const effect = explosionEffects[i]; effect.age += dt;
+      const t = Math.min(1, effect.age / effect.life);
+      effect.mesh.scale.setScalar(0.5 + t * 7.5);
+      effect.material.opacity = (1 - t) * 0.95;
+      for (const shard of effect.debris) {
+        shard.velocity.y -= 14 * dt;
+        shard.mesh.position.addScaledVector(shard.velocity, dt);
+        shard.mesh.rotation.x += shard.spin * dt;
+        shard.mesh.rotation.z += shard.spin * 0.7 * dt;
+      }
+      if (t < 1) continue;
+      scene.remove(effect.mesh); effect.mesh.geometry.dispose(); effect.material.dispose();
+      for (const shard of effect.debris) { scene.remove(shard.mesh); shard.mesh.geometry.dispose(); shard.mesh.material.dispose(); }
+      explosionEffects.splice(i, 1);
     }
     smoke.update(dt);
 
@@ -1003,7 +1353,6 @@ async function main() {
     if (state.lastHit) notes.push(`LAST HIT: ${state.lastHit.result.toUpperCase()}${state.lastHit.effects.length ? ` — ${state.lastHit.effects.join(", ")}` : ""}`);
     if (!abilities.canDrive) notes.push("MOBILITY DISABLED");
     if (camp && !notes.length) notes.push("fully stocked");
-    const crew = state.activeCrewRoles.map((r) => `${r.slice(0, 3).toUpperCase()} ${state.crew[r]} ${Math.floor(state.crewHp[r])}/5HP`).join(" · ");
     const targetReadout = testTargets.map((target) => {
       if (target.kind === "infantry") return `${target.name}: ${Math.floor(target.health)}/5 HP${target.destroyed ? " OUT" : ""}`;
       const casualties = target.activeCrewRoles.filter((role) => target.crew[role] === "out").length;
@@ -1012,16 +1361,77 @@ async function main() {
     status.textContent = [
       objective,
       `FUEL ${Math.round(state.fuel)}/${LIMITS.fuel} L   AMMO ${Math.floor(state.ammo)}/${LIMITS.ammo}` + (state.fuel <= 0 ? "   OUT OF FUEL" : ""),
-      `VEHICLE HP ${Math.floor(state.health)}/${state.maxHealth}`,
       repairStatus,
-      `SHELL ${selectedShellCategory}  PEN ${runtimeShells[selectedShellCategory].penetration}  ${Math.floor(state.ammoByType[selectedShellCategory])}/${PLAYER_AMMO_CAPACITY[selectedShellCategory]}  [1 APHE  2 HE  3 APCR]${reloadRemaining > 0 ? `  RELOAD ${reloadRemaining.toFixed(1)}s` : ""}`,
-      focusTarget ? `AIM ${focusTarget.name}  FOCUS ${Math.round(focusProgress * 100)}%${selectedShellCategory === "APHE" ? `  APHE POST-PEN ${THREE.MathUtils.lerp(TIGER_TUNING.apheFocusDamageMinimum, TIGER_TUNING.apheFocusDamageMaximum, focusProgress).toFixed(1)}` : selectedShellCategory === "APCR" ? `  APCR POST-PEN ${THREE.MathUtils.lerp(TIGER_TUNING.apcrFocusDamageMinimum, TIGER_TUNING.apcrFocusDamageMaximum, focusProgress).toFixed(1)}` : ""}` : "",
+      focusTarget ? `AIM ${focusTarget.name}  FOCUS ${Math.round(focusProgress * 100)}%${aimedShellCategory() === "APHE" ? `  APHE POST-PEN ${THREE.MathUtils.lerp(TIGER_TUNING.apheFocusDamageMinimum, TIGER_TUNING.apheFocusDamageMaximum, focusProgress).toFixed(1)}` : aimedShellCategory() === "APCR" ? `  APCR POST-PEN ${THREE.MathUtils.lerp(TIGER_TUNING.apcrFocusDamageMinimum, TIGER_TUNING.apcrFocusDamageMaximum, focusProgress).toFixed(1)}` : ""}` : "",
       cursorTarget ? (barrelAligned ? "BARREL ON TARGET" : "ALIGNING BARREL") : "",
-      `CREW ${crew}`,
-      "TEST TARGETS  (hitboxes toggle above)",
+      `${mission.name.toUpperCase()}  (vehicle hitboxes toggle above)`,
       ...targetReadout,
       camp ? `${camp.name}: ${notes.join(" · ")}` : "",
     ].filter(Boolean).join("\n");
+
+    combatHud.hpCurrent.textContent = String(Math.floor(state.health));
+    combatHud.hpMaximum.textContent = String(state.maxHealth);
+    const healthRatio = THREE.MathUtils.clamp(state.health / Math.max(state.maxHealth, 1), 0, 1);
+    combatHud.hpFill.style.width = `${healthRatio * 100}%`;
+    combatHud.hpFill.classList.toggle("warning", healthRatio <= 0.6 && healthRatio > 0.3);
+    combatHud.hpFill.classList.toggle("critical", healthRatio <= 0.3);
+    for (const [category, element] of Object.entries(combatHud.shellAmmo)) {
+      element.textContent = String(Math.floor(state.ammoByType[category]));
+    }
+    for (const card of combatHud.shellCards) {
+      card.classList.toggle("selected", card.dataset.weaponShell === selectedShellCategory);
+    }
+    combatHud.chamber.textContent = loadedShellCategory
+      ? `CHAMBER ${loadedShellCategory}${loadedShellCategory !== selectedShellCategory ? ` · NEXT ${selectedShellCategory}` : ""}`
+      : reloadRemaining > 0
+        ? `LOADING ${reloadShellCategory ?? selectedShellCategory}`
+        : "CHAMBER EMPTY";
+    combatHud.mgAmmo.textContent = `${Math.floor(state.machineGunAmmo)}/${state.machineGunAmmoCapacity ?? MACHINE_GUN_AMMO_CAPACITY}`;
+
+    const partLabels = {
+      leftTrack: "LEFT TRACK", rightTrack: "RIGHT TRACK", engine: "ENGINE",
+      transmission: "TRANSMISSION", gun: "MAIN GUN", turretRing: "TURRET RING", ammoRack: "AMMO RACK",
+    };
+    const damageAlerts = Object.entries(state.parts)
+      .filter(([, condition]) => condition !== "ok")
+      .map(([part, condition]) => `${partLabels[part] ?? part.toUpperCase()} ${condition.toUpperCase()}`);
+    damageAlerts.push(...state.activeCrewRoles
+      .filter((role) => state.crew[role] === "out" || state.crew[role] === "wounded")
+      .map((role) => `${role.toUpperCase()} ${state.crew[role] === "out" ? "KILLED" : "WOUNDED"}`));
+    for (const role of ["driver", "gunner"]) {
+      if (state.crew[role] === "out" && (state.crewReplacementTimers[role] ?? 0) > 0) damageAlerts.push(`${role.toUpperCase()} REPLACEMENT ${Math.ceil(state.crewReplacementTimers[role])}s`);
+      else if (state.crewReplaced[role]) damageAlerts.push(`${role.toUpperCase()} REPLACED`);
+    }
+    const alertText = damageAlerts.length ? damageAlerts.join("|") : "NOMINAL";
+    if (alertText !== previousAlertText) {
+      combatHud.alerts.replaceChildren();
+      for (const message of damageAlerts.length ? damageAlerts : ["CREW & MODULES NOMINAL"]) {
+        const badge = document.createElement("span");
+        badge.className = damageAlerts.length ? "combat-alert" : "combat-alert nominal";
+        badge.textContent = message;
+        combatHud.alerts.append(badge);
+      }
+      previousAlertText = alertText;
+    }
+
+    const selectedAmmo = state.ammoByType[selectedShellCategory];
+    const reloadReady = reloadRemaining <= 0 && abilities.canFire && loadedShellCategory !== null;
+    const reloadProgress = reloadDuration > 0
+      ? THREE.MathUtils.clamp(1 - reloadRemaining / reloadDuration, 0, 1)
+      : 1;
+    combatHud.reloadFill.style.width = `${reloadProgress * 100}%`;
+    combatHud.reloadFill.classList.toggle("ready", reloadReady);
+    combatHud.reloadLabel.classList.toggle("ready", reloadReady);
+    combatHud.reloadLabel.classList.toggle("disabled", !abilities.canFire || (!loadedShellCategory && reloadRemaining <= 0));
+    combatHud.reloadLabel.textContent = !abilities.canFire
+      ? "GUN DISABLED"
+      : reloadRemaining > 0
+        ? `RELOAD ${reloadRemaining.toFixed(1)}s`
+        : loadedShellCategory
+          ? "READY"
+          : selectedAmmo <= 0
+            ? "OUT OF AMMO"
+            : "LOAD ROUND";
 
     // Camera follows the tank, snapped to the pixel grid
     const p = tank.root.position;
@@ -1116,6 +1526,7 @@ async function main() {
 
     // Render the scene small, then show it big
     post.uniforms.uSeed.value = Math.floor(performance.now() / 100) % 1000; // new grain 10x per second
+    if (multiplayer) multiplayer.sendInput({ throttle, steer, turretYaw: tank.turret.rotation.y, gunPitch: tank.gun.rotation.x });
     renderer.setRenderTarget(target);
     renderer.render(scene, camera);
     renderer.setRenderTarget(null);

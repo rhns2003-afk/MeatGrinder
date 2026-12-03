@@ -4,9 +4,11 @@ import { PLAYER_AMMO_CAPACITY, PLAYER_STARTING_AMMO, SHELL_CATEGORY_ORDER } from
 
 export { CREW_ROLES };
 export const LIMITS = { fuel: 540, ammo: 92 };
+export const MACHINE_GUN_AMMO_CAPACITY = 1200;
 
 const FUEL_RATE = 30;   // litres per second while refuelling
 const AMMO_RATE = 4;    // shells per second while resupplying
+const MACHINE_GUN_AMMO_RATE = 80; // rounds per second while resupplying
 const CREW_TIME = 2.5;  // seconds to replace one crew member
 
 export function createTankState() {
@@ -29,6 +31,8 @@ export function createTankState() {
     fuel: LIMITS.fuel,
     ammo: LIMITS.ammo,
     ammoByType: { ...PLAYER_STARTING_AMMO },
+    machineGunAmmo: MACHINE_GUN_AMMO_CAPACITY,
+    machineGunAmmoCapacity: MACHINE_GUN_AMMO_CAPACITY,
     crewTimer: 0,
     partRepairTimer: 0,
     partRepairTarget: null,
@@ -66,12 +70,19 @@ export function serviceTick(state, dt, engineOff) {
     state.ammo = Math.min(LIMITS.ammo, state.ammo + added);
     doing.push("RESUPPLYING AMMO");
   }
+  if (state.machineGunAmmo < state.machineGunAmmoCapacity) {
+    state.machineGunAmmo = Math.min(
+      state.machineGunAmmoCapacity,
+      state.machineGunAmmo + MACHINE_GUN_AMMO_RATE * dt,
+    );
+    doing.push("RESUPPLYING MG AMMO");
+  }
   if (engineOff && state.fuel < LIMITS.fuel) {
     state.fuel = Math.min(LIMITS.fuel, state.fuel + FUEL_RATE * dt);
     doing.push("REFUELLING");
   }
 
-  const hurt = state.activeCrewRoles.find((r) => state.crew[r] !== "ok");
+  const hurt = state.activeCrewRoles.find((r) => state.crew[r] === "wounded");
   if (hurt) {
     doing.push(`REPLACING ${hurt.toUpperCase()}`);
     state.crewTimer += dt;

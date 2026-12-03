@@ -140,6 +140,14 @@ export class EngineAudio {
     this.playTransient(sound);
   }
 
+  playAmmoExplosion() {
+    if (!this.context || !this.nodes) return;
+    this.playTransient({
+      frequencyStart: 48, frequencyEnd: 22, duration: 0.95,
+      toneVolume: 0.8, noiseVolume: 0.9, noiseFrequency: 360, wave: "sawtooth",
+    });
+  }
+
   playTransient({ frequencyStart, frequencyEnd, duration, toneVolume, noiseVolume, noiseFrequency, wave }) {
     const context = this.context;
     const now = context.currentTime;

@@ -15,7 +15,7 @@ export async function loadMission(url) {
   return normalizeMission(await res.json());
 }
 
-function normalizeMission(m) {
+export function normalizeMission(m) {
   if (!m || !Array.isArray(m.grid) || m.grid.length === 0) throw new Error("Not a mission file");
   const tileSize = Number(m.tileSize) || 4;
   const cols = Math.max(...m.grid.map((r) => r.length));
@@ -33,6 +33,9 @@ function normalizeMission(m) {
     playerSpawns: m.playerSpawns?.length
       ? m.playerSpawns
       : [{ x: (cols * tileSize) / 2, z: (grid.length * tileSize) / 2, heading: 0 }],
+    trainingTargets: Array.isArray(m.trainingTargets) ? m.trainingTargets : [],
+    enemySpawns: Array.isArray(m.enemySpawns) ? m.enemySpawns : [],
+    units: Array.isArray(m.units) ? m.units : [],
   };
 }
 

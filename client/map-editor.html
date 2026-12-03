@@ -1,0 +1,18 @@
+﻿<!doctype html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MeatGrinder — Map Editor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111611;color:#e7eadb;font:13px monospace}header{padding:10px 16px;background:#1a2118;border-bottom:1px solid #59624c;display:flex;gap:14px;align-items:center;flex-wrap:wrap}a,button,select,input{font:inherit;color:inherit;background:#20271c;border:1px solid #626e50;padding:7px}a{color:#c9d9a9;text-decoration:none}main{display:grid;grid-template-columns:240px 1fr;height:calc(100vh - 52px)}aside{padding:12px;border-right:1px solid #59624c;overflow:auto}aside label{display:block;margin:12px 0 5px;color:#b9c5a8}aside select,aside button{width:100%}#unit-config label{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:10px}#unit-config input{width:80px;min-width:0}#unit-config strong{display:block;margin-top:12px;color:#e6d28f}.tools{display:grid;grid-template-columns:1fr 1fr;gap:6px}.tools button.active{outline:2px solid #dfc46b;color:#fff}.hint{color:#89947d;font-size:11px;line-height:1.5}.stage{overflow:auto;padding:18px}canvas{image-rendering:pixelated;border:1px solid #68735a;cursor:crosshair;max-width:none}.status{color:#bcc9a7;margin:8px 0}@media(max-width:720px){main{grid-template-columns:180px 1fr}aside{padding:8px}.stage{padding:8px}}
+</style></head><body>
+<header><strong>FIELD MAP EDITOR</strong><a href="/">MAIN MENU</a><a href="/game.html?mode=campaign&amp;map=draft">PLAY CURRENT DRAFT</a><button id="new">NEW MAP</button><button id="save-map">SAVE MAP</button><select id="saved-maps"><option value="">Saved maps…</option></select><button id="load-saved">LOAD SAVED</button><button id="import">IMPORT JSON</button><button id="export">EXPORT JSON</button><input id="file" type="file" accept="application/json" hidden></header>
+<main><aside>
+<label for="template">START FROM MAP</label><select id="template"><option value="mission1">Breakout</option><option value="shooting-range">Shooting Range</option><option value="open-field">Open Field</option></select><button id="load-template">Load selected map</button>
+<label for="map-name">MAP NAME</label><input id="map-name" value="Untitled Field">
+<label>TERRAIN PAINT</label><div class="tools" id="terrain-tools"></div>
+<label>PLACE PROP</label><div class="tools" id="prop-tools"></div>
+<label>PLACE VEHICLE</label><div class="tools"><button data-tool="dummyTank">Dummy Tiger</button><button data-tool="activeTank">Active Tiger</button></div>
+<label>PLACE SPAWN</label><div class="tools"><button data-tool="player">Player spawn</button><button data-tool="enemy">Enemy spawn</button></div>
+<label for="heading">SPAWN HEADING (degrees)</label><input id="heading" type="number" value="180" min="0" max="359">
+<label>OBJECTS</label><button id="clear-props">Clear placed props</button><button id="clear-spawns">Clear spawns</button>
+<label>VEHICLE MANAGER</label><select id="unit-select"><option value="">Select a placed vehicle</option></select><div id="unit-config" hidden></div><button id="delete-unit">Remove selected vehicle</button>
+<p class="hint">Choose a terrain brush and click or drag cells. Props and spawns are placed at the clicked cell center. Mission JSON exports directly to the game's mission format.</p>
+</aside><section class="stage"><div class="status" id="status">Loading map…</div><canvas id="grid"></canvas></section></main><script type="module" src="/src/mapEditor.js"></script></body></html>

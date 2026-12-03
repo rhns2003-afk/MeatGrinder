@@ -115,7 +115,7 @@ export class ProjectileSystem {
     return () => this.targets.delete(target);
   }
 
-  fire({ origin, direction, shell, shooter = null, spreadRadians = 0 }) {
+  fire({ origin, direction, shell, shooter = null, spreadRadians = 0, visualOnly = false }) {
     const shotDirection = direction.clone().normalize();
     if (spreadRadians > 0) {
       const right = new THREE.Vector3().crossVectors(shotDirection, this.up).normalize();
@@ -126,6 +126,7 @@ export class ProjectileSystem {
       shotDirection.addScaledVector(right, Math.cos(angle) * radius);
       shotDirection.addScaledVector(up, Math.sin(angle) * radius).normalize();
     }
+    const replicatedDirection = shotDirection.clone();
 
     const material = new THREE.MeshBasicMaterial({ color: shell.projectileColor, toneMapped: false });
     const mesh = new THREE.Mesh(SHELL_GEO, material);
@@ -133,10 +134,10 @@ export class ProjectileSystem {
     mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), shotDirection);
     this.scene.add(mesh);
     this.projectiles.push({
-      mesh, material, shell, shooter, direction: shotDirection,
+      mesh, material, shell, shooter, visualOnly, direction: shotDirection,
       velocity: shotDirection.multiplyScalar(shell.muzzleVelocity), age: 0,
     });
-    return true;
+    return replicatedDirection;
   }
 
   update(dt) {
@@ -159,7 +160,7 @@ export class ProjectileSystem {
 
       let targetHit = null;
       for (const target of this.targets) {
-        if (target === projectile.shooter || target.destroyed) continue;
+        if (target === projectile.shooter || target.destroyed || (projectile.shooter?.team && target.team === projectile.shooter.team)) continue;
         const topDownNonHEShot = projectile.shell.category !== "HE" && projectile.direction.y < -0.72;
         const candidates = [
           { hit: segmentTargetHit(start, end, target), component: null },
@@ -174,10 +175,10 @@ export class ProjectileSystem {
 
       const worldT = worldHit ? worldHit.distance / Math.max(segmentLength, 1e-6) : Infinity;
       if (targetHit && targetHit.hit.t <= worldT) {
-        this.impact(projectile, targetHit.hit.point, targetHit.target, targetHit.component);
+        this.impact(projectile, targetHit.hit.point, projectile.visualOnly ? null : targetHit.target, projectile.visualOnly ? null : targetHit.component, projectile.visualOnly);
         this.removeProjectile(i);
       } else if (worldHit) {
-        this.impact(projectile, worldHit.point, null);
+        this.impact(projectile, worldHit.point, null, null, projectile.visualOnly);
         this.removeProjectile(i);
       } else {
         projectile.mesh.position.copy(end);
@@ -199,7 +200,7 @@ export class ProjectileSystem {
     }
   }
 
-  impact(projectile, point, directTarget, component = null) {
+  impact(projectile, point, directTarget, component = null, visualOnly = false) {
     const { shell } = projectile;
     let directResult = null;
     const hitResults = [];
@@ -209,9 +210,9 @@ export class ProjectileSystem {
       hitResults.push({ target: directTarget, result: directResult });
     }
 
-    if (shell.blastRadius > 0 && shell.blastDamage > 0) {
+    if (!visualOnly && shell.blastRadius > 0 && shell.blastDamage > 0) {
       for (const target of this.targets) {
-        if (target === projectile.shooter || target.destroyed) continue;
+        if (target === projectile.shooter || target.destroyed || (projectile.shooter?.team && target.team === projectile.shooter.team)) continue;
         if (target === directTarget && !(shell.category === "HE" && component)) continue;
         const center = new THREE.Vector3(target.position.x, target.position.y + target.hitHeight * 0.5, target.position.z);
         const distance = center.distanceTo(point);
@@ -237,7 +238,7 @@ export class ProjectileSystem {
       this.impacts.push({ mesh, material, radius: shell.explosionRadius, duration, life: duration });
     }
 
-    this.onImpact({ position: point, shell, directTarget, directResult, hitResults });
+    if (!visualOnly) this.onImpact({ position: point, shell, directTarget, directResult, hitResults });
   }
 
   removeProjectile(index) {

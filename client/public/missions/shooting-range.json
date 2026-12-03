@@ -1,0 +1,139 @@
+﻿{
+    "version":  2,
+    "name":  "Shooting Range",
+    "tileSize":  4,
+    "grid":  [
+                 "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..==========================..T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T.............,,,,,,............",
+                 "T.............,,,,,,............",
+                 "T.............,,,,,,............",
+                 "T.............,,,,,,............",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "T..............................T",
+                 "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+             ],
+    "props":  [
+
+              ],
+    "scatter":  [
+                    {
+                        "type":  "shrub",
+                        "count":  30,
+                        "tiles":  ".,"
+                    }
+                ],
+    "camps":  [
+
+              ],
+    "objectives":  [
+
+                   ],
+    "playerSpawns":  [
+                         {
+                             "x":  64,
+                             "z":  100,
+                             "heading":  3.14159
+                         }
+                     ],
+    "enemySpawns":  [
+
+                    ],
+    "units":  [
+                  {
+                      "x":  48,
+                      "shell":  {
+                                    "postPenDamage":  6,
+                                    "muzzleVelocity":  50,
+                                    "barrelDamageChance":  0.08,
+                                    "gravity":  9.81,
+                                    "blastRadius":  1.5,
+                                    "category":  "APHE",
+                                    "directDamage":  100,
+                                    "moduleDamageChance":  0.42,
+                                    "blastDamage":  4,
+                                    "ammoDetonationChance":  0.42,
+                                    "crewCasualtyChance":  0.22,
+                                    "trackDamageChance":  0.72,
+                                    "explosionRadius":  1.25,
+                                    "penetration":  12
+                                },
+                      "id":  "range-active-tiger",
+                      "type":  "activeTank",
+                      "maxHealth":  10,
+                      "name":  "Active Range Tiger",
+                      "turretArmor":  {
+                                          "top":  2,
+                                          "front":  8,
+                                          "side":  4,
+                                          "rear":  4
+                                      },
+                      "heading":  0.364,
+                      "armor":  {
+                                    "top":  2,
+                                    "front":  10,
+                                    "side":  6,
+                                    "rear":  4
+                                },
+                      "z":  58
+                  },
+                  {
+                      "x":  76,
+                      "shell":  {
+                                    "postPenDamage":  6,
+                                    "muzzleVelocity":  50,
+                                    "barrelDamageChance":  0.08,
+                                    "gravity":  9.81,
+                                    "blastRadius":  1.5,
+                                    "category":  "APHE",
+                                    "directDamage":  100,
+                                    "moduleDamageChance":  0.42,
+                                    "blastDamage":  4,
+                                    "ammoDetonationChance":  0.42,
+                                    "crewCasualtyChance":  0.22,
+                                    "trackDamageChance":  0.72,
+                                    "explosionRadius":  1.25,
+                                    "penetration":  12
+                                },
+                      "id":  "range-dummy-tiger",
+                      "type":  "dummyTank",
+                      "maxHealth":  10,
+                      "name":  "Dummy Range Tiger",
+                      "turretArmor":  {
+                                          "top":  2,
+                                          "front":  8,
+                                          "side":  4,
+                                          "rear":  4
+                                      },
+                      "heading":  0,
+                      "armor":  {
+                                    "top":  2,
+                                    "front":  10,
+                                    "side":  6,
+                                    "rear":  4
+                                },
+                      "z":  72
+                  }
+              ]
+}

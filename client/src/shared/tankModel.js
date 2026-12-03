@@ -151,6 +151,7 @@ export function buildTiger(skins, model = loadModel()) {
   gun.position.y = 0.5;
   turret.add(gun);
   const gunRecoil = new THREE.Group(); // meshes slide back while the gun pivot keeps its aim
+  gunRecoil.name = "tank-gun-recoil";
   gun.add(gunRecoil);
   const parents = { hull: body, turret, gun: gunRecoil };
 
