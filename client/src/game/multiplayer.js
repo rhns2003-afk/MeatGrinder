@@ -53,7 +53,12 @@ export class MultiplayerClient {
   sendInput(input, now = performance.now()) {
     if (now - this.lastInputAt < 45) return;
     this.lastInputAt = now;
-    this.send({ type: "input", ...input });
+    const { turretYaw, turretWorldYaw, ...controls } = input;
+    const worldYaw = Number.isFinite(Number(turretWorldYaw)) ? Number(turretWorldYaw) : Number(turretYaw);
+    const normalizedTurretWorldYaw = Number.isFinite(worldYaw)
+      ? Math.atan2(Math.sin(worldYaw), Math.cos(worldYaw))
+      : 0;
+    this.send({ type: "input", ...controls, turretWorldYaw: normalizedTurretWorldYaw });
   }
 
   sendShot(category, origin, direction, spreadRadians = 0, focusDamage = null) {

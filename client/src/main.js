@@ -454,7 +454,11 @@ async function main() {
       remote.name = playerData.nickname || "Player";
       remote.team = playerData.team;
       remote.remotePlayerId = playerData.id;
-      remote.networkTarget = { position: position.clone(), heading: playerData.heading, turretYaw: playerData.turretYaw ?? 0, gunPitch: playerData.gunPitch ?? 0 };
+      remote.networkTarget = {
+        position: position.clone(), heading: playerData.heading,
+        turretWorldYaw: playerData.turretWorldYaw ?? playerData.heading + (playerData.turretYaw ?? 0),
+        gunPitch: playerData.gunPitch ?? 0,
+      };
       const root = tank.root.clone(true);
       root.position.copy(position); root.rotation.y = playerData.heading;
       root.traverse((object) => { if (object.name === "player-hitbox-debug") object.visible = false; });
@@ -470,7 +474,7 @@ async function main() {
     const target = remote.networkTarget;
     target.position.set(playerData.x, 0, playerData.z);
     target.heading = playerData.heading;
-    target.turretYaw = playerData.turretYaw ?? 0;
+    target.turretWorldYaw = playerData.turretWorldYaw ?? playerData.heading + (playerData.turretYaw ?? 0);
     target.gunPitch = playerData.gunPitch ?? 0;
     remote.nickname = playerData.nickname;
     remote.team = playerData.team;
@@ -607,6 +611,7 @@ async function main() {
   const multiplayerStatus = document.getElementById("multiplayer-status");
   const multiplayerRoster = document.getElementById("multiplayer-roster");
   let networkInitialized = false;
+  let networkSelfPose = null;
   function applyNetworkPlayers(players, roomStatus = "waiting") {
     const present = new Set(players.map((player) => player.id));
     for (const player of players) {
@@ -622,12 +627,13 @@ async function main() {
         state.machineGunAmmo = player.machineGunAmmo ?? state.machineGunAmmo;
         if (Number.isFinite(player.reloadRemaining)) reloadRemaining = Math.max(0, player.reloadRemaining / 1000);
         const serverPosition = new THREE.Vector3(player.x, 0, player.z);
-        if (!networkInitialized) tank.root.position.copy(serverPosition);
-        else tank.root.position.lerp(serverPosition, 0.22);
-        heading += angleDiff(heading, player.heading) * 0.22;
+        networkSelfPose = { position: serverPosition, heading: player.heading };
+        if (!networkInitialized) {
+          tank.root.position.copy(serverPosition);
+          heading = player.heading;
+          tank.root.rotation.y = heading;
+        }
         speed = player.speed ?? speed;
-        tank.turret.rotation.y = player.turretYaw ?? tank.turret.rotation.y;
-        tank.gun.rotation.x = player.gunPitch ?? tank.gun.rotation.x;
         state.position = tank.root.position; state.heading = heading;
         if (state.destroyed) tank.root.visible = false;
         networkInitialized = true;
@@ -975,7 +981,10 @@ async function main() {
       remote.visualRoot.rotation.y += angleDiff(remote.visualRoot.rotation.y, remote.networkTarget.heading) * blend;
       remote.position.copy(remote.visualRoot.position);
       remote.heading = remote.visualRoot.rotation.y;
-      if (remote.aiTurret) remote.aiTurret.rotation.y += angleDiff(remote.aiTurret.rotation.y, remote.networkTarget.turretYaw) * blend;
+      if (remote.aiTurret) {
+        const localTurretYaw = angleDiff(remote.visualRoot.rotation.y, remote.networkTarget.turretWorldYaw);
+        remote.aiTurret.rotation.y += angleDiff(remote.aiTurret.rotation.y, localTurretYaw) * blend;
+      }
       if (remote.aiGun) remote.aiGun.rotation.x += (remote.networkTarget.gunPitch - remote.aiGun.rotation.x) * blend;
     }
     for (const enemy of enemyTanks) {
@@ -1025,7 +1034,7 @@ async function main() {
     // Drive (only while the engine is running)
     const networkCanControl = !multiplayer || multiplayer.started;
     const throttle = running && networkCanControl ? (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0) : 0;
-    const steer = running && networkCanControl ? (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0) : 0;
+    const steer = running && networkCanControl ? (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0) : 0;
     const terrain = 1; // YOUR TURN: the speed multiplier of the tile under the tank
     const speedLimit = throttle < 0 ? TIGER_TUNING.reverseTopSpeed : TIGER_TUNING.forwardTopSpeed;
     const targetSpeed = abilities.canDrive && (throttle >= 0 || abilities.canReverse)
@@ -1047,21 +1056,30 @@ async function main() {
       ? THREE.MathUtils.clamp(Math.abs(speed) / TIGER_TUNING.forwardTopSpeed + Math.abs(throttle) * 0.55, 0, 1)
       : 0;
     engineAudio.update(startTimer > 0, audioLoad);
-    heading += steer * TIGER_TUNING.hullTurnRate * abilities.turnMul * dt;
-
-    tank.root.position.x += Math.sin(heading) * speed * dt;
-    tank.root.position.z += Math.cos(heading) * speed * dt;
-    // Push the tank out of walls, trees, houses and water
-    if (collide(mission, tank.root.position, heading)) speed *= Math.max(0, 1 - 6 * dt);
-    // Solid props block the tank; shrubs and rubble collapse under it
-    const hit = world.update(tank.root.position, heading, dt);
-    if (hit.pushed) speed *= Math.max(0, 1 - 6 * dt);
-    for (const c of hit.crushed) {
-      for (let i = 0; i < 6; i++) {
-        smoke.emit(new THREE.Vector3(c.x, 0.4, c.z), {
-          vel: new THREE.Vector3((Math.random() - 0.5) * 1.6, 0.8 + Math.random() * 0.8, (Math.random() - 0.5) * 1.6),
-          size0: 0.2, size1: 0.8, life: 0.8, alpha: 0.5, shade: 0.95,
-        });
+    if (multiplayer) {
+      // The server owns online movement. Smoothly follow its snapshots instead of
+      // running a second local simulation that fights the authoritative pose.
+      if (networkSelfPose) {
+        const blend = 1 - Math.exp(-dt * 14);
+        tank.root.position.lerp(networkSelfPose.position, blend);
+        heading += angleDiff(heading, networkSelfPose.heading) * blend;
+      }
+    } else {
+      heading += steer * TIGER_TUNING.hullTurnRate * abilities.turnMul * dt;
+      tank.root.position.x += Math.sin(heading) * speed * dt;
+      tank.root.position.z += Math.cos(heading) * speed * dt;
+      // Push the tank out of walls, trees, houses and water
+      if (collide(mission, tank.root.position, heading)) speed *= Math.max(0, 1 - 6 * dt);
+      // Solid props block the tank; shrubs and rubble collapse under it
+      const hit = world.update(tank.root.position, heading, dt);
+      if (hit.pushed) speed *= Math.max(0, 1 - 6 * dt);
+      for (const c of hit.crushed) {
+        for (let i = 0; i < 6; i++) {
+          smoke.emit(new THREE.Vector3(c.x, 0.4, c.z), {
+            vel: new THREE.Vector3((Math.random() - 0.5) * 1.6, 0.8 + Math.random() * 0.8, (Math.random() - 0.5) * 1.6),
+            size0: 0.2, size1: 0.8, life: 0.8, alpha: 0.5, shade: 0.95,
+          });
+        }
       }
     }
     tank.root.rotation.y = heading;
@@ -1526,7 +1544,7 @@ async function main() {
 
     // Render the scene small, then show it big
     post.uniforms.uSeed.value = Math.floor(performance.now() / 100) % 1000; // new grain 10x per second
-    if (multiplayer) multiplayer.sendInput({ throttle, steer, turretYaw: tank.turret.rotation.y, gunPitch: tank.gun.rotation.x });
+    if (multiplayer) multiplayer.sendInput({ throttle, steer, turretWorldYaw: heading + tank.turret.rotation.y, gunPitch: tank.gun.rotation.x });
     renderer.setRenderTarget(target);
     renderer.render(scene, camera);
     renderer.setRenderTarget(null);

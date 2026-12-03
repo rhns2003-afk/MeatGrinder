@@ -34,7 +34,8 @@ function stateFor(player) {
   return {
     id: player.id, nickname: player.nickname, team: player.team,
     x: player.x, z: player.z, heading: player.heading,
-    turretYaw: player.turretYaw, gunPitch: player.gunPitch, speed: player.speed,
+    turretYaw: normalizeAngle(player.turretWorldYaw - player.heading),
+    turretWorldYaw: player.turretWorldYaw, gunPitch: player.gunPitch, speed: player.speed,
     health: player.health, maxHealth: player.maxHealth,
     parts: player.parts, crew: player.crew, crewHp: player.crewHp,
     crewReplacementTimers: player.crewReplacementTimers, crewReplaced: player.crewReplaced,
@@ -75,7 +76,7 @@ function makePlayer(socket, message, room, team) {
   return {
     id, socket, room, nickname: safeName(message.nickname), team,
     x: base.x + (team === "red" ? offset : -offset), z: base.z, heading: base.heading,
-    speed: 0, throttle: 0, steer: 0, turretYaw: 0, gunPitch: 0,
+    speed: 0, throttle: 0, steer: 0, turretWorldYaw: base.heading, gunPitch: 0,
     lastMainShot: 0, lastMgShot: 0,
     ...combat, activeCrewRoles: [...CREW_ROLES],
     armor: { front: 10, side: 6, rear: 4, top: 2 }, turretArmor: { front: 8, side: 4, rear: 4, top: 2 }, openTop: false,
@@ -125,6 +126,10 @@ function joinRoom(socket, message) {
 function finiteNumber(value, fallback, min, max) {
   const number = Number(value);
   return Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback;
+}
+function normalizeAngle(value, fallback = 0) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.atan2(Math.sin(number), Math.cos(number)) : fallback;
 }
 function localPoint(point, target) {
   const dx = point.x - target.x, dz = point.z - target.z;
@@ -259,7 +264,10 @@ function handleMessage(socket, message) {
   if (message.type === "input") {
     player.throttle = finiteNumber(message.throttle, 0, -1, 1);
     player.steer = finiteNumber(message.steer, 0, -1, 1);
-    player.turretYaw = finiteNumber(message.turretYaw, 0, -Math.PI * 2, Math.PI * 2);
+    const turretWorldYaw = Number(message.turretWorldYaw);
+    player.turretWorldYaw = normalizeAngle(Number.isFinite(turretWorldYaw)
+      ? turretWorldYaw
+      : player.heading + finiteNumber(message.turretYaw, 0, -Math.PI * 2, Math.PI * 2));
     player.gunPitch = finiteNumber(message.gunPitch, 0, -0.4, 0.5);
   } else if (message.type === "shot") {
     if (roomStatus(room) !== "started" || player.destroyed) return;
@@ -316,7 +324,8 @@ function tickRoom(room, dt) {
     const targetSpeed = throttle < 0 ? -TIGER.reverseTopSpeed * abilities.speedMul : throttle > 0 ? TIGER.forwardTopSpeed * abilities.speedMul : 0;
     const acceleration = throttle < 0 ? TIGER.reverseAcceleration : throttle > 0 ? TIGER.forwardAcceleration : TIGER.coastingDeceleration;
     player.speed += Math.max(-acceleration * dt, Math.min(acceleration * dt, targetSpeed - player.speed));
-    player.heading = (player.heading + (abilities.canDrive ? player.steer * abilities.turnMul : 0) * TIGER.hullTurnRate * dt + Math.PI * 3) % (Math.PI * 2);
+    const nextHeading = player.heading + (abilities.canDrive ? player.steer * abilities.turnMul : 0) * TIGER.hullTurnRate * dt;
+    player.heading = ((nextHeading % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
     const nextX = player.x + Math.sin(player.heading) * player.speed * dt;
     const nextZ = player.z + Math.cos(player.heading) * player.speed * dt;
     if (!blocked(nextX, nextZ)) { player.x = nextX; player.z = nextZ; }
