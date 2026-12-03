@@ -16,7 +16,9 @@ const PART_STEP = { ok: "damaged", damaged: "disabled", disabled: "disabled" };
 // When a shell gets inside, what does it find? Higher number = more likely.
 const PENETRATION_MODULE_WEIGHTS = { gun: 0.12, turretRing: 1.5, ammoRack: 1 };
 const HULL_MODULE_WEIGHTS = {
-  front: { transmission: 2, engine: 1.4, leftTrack: 1, rightTrack: 1, ammoRack: 1, gun: 0.12 },
+  // The engine sits behind the crew and transmission; a frontal hull hit can
+  // damage the transmission or tracks but should not roll an engine hit.
+  front: { transmission: 2, leftTrack: 1, rightTrack: 1, ammoRack: 1, gun: 0.12 },
   side:  { leftTrack: 3, rightTrack: 3, engine: 2, transmission: 1, ammoRack: 1.2, gun: 0.12 },
   rear:  { engine: 3, transmission: 2, leftTrack: 1.5, rightTrack: 1.5, ammoRack: 1, gun: 0.12 },
   top:   { engine: 2, transmission: 1.2, leftTrack: 1, rightTrack: 1, ammoRack: 1.5, gun: 0.12 },

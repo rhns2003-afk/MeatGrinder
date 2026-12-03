@@ -371,8 +371,22 @@ async function main() {
       color, transparent: true, opacity: 0.95, depthWrite: false,
     }));
     lines.position.set(0, target.hitHeight * 0.5, target.hitCenterOffsetZ);
-    lines.visible = hitbox.visible;
-    return lines;
+    lines.visible = true;
+    const debugGroup = new THREE.Group();
+    debugGroup.add(lines);
+    const frontZ = target.hitCenterOffsetZ + target.hitHalfLength;
+    const markerY = target.hitHeight * 0.5;
+    const markerGeometry = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, markerY, target.hitCenterOffsetZ), new THREE.Vector3(0, markerY, frontZ),
+      new THREE.Vector3(0, markerY, frontZ), new THREE.Vector3(-0.38, markerY, frontZ - 0.58),
+      new THREE.Vector3(0, markerY, frontZ), new THREE.Vector3(0.38, markerY, frontZ - 0.58),
+    ]);
+    const frontMarker = new THREE.LineSegments(markerGeometry, new THREE.LineBasicMaterial({
+      color: 0xffe45c, transparent: true, opacity: 1, depthWrite: false,
+    }));
+    debugGroup.add(frontMarker);
+    debugGroup.visible = hitbox.visible;
+    return debugGroup;
   };
   const addTankTarget = ({ id, name, forward, right, x, z, openTop = false, team = "red", unitSpec = null }) => {
     const position = Number.isFinite(x) && Number.isFinite(z)
@@ -643,6 +657,15 @@ async function main() {
     const roster = players.map((player) => `${player.team.toUpperCase()} · ${player.nickname}${player.id === multiplayer?.playerId ? " (you)" : ""}`).join("   |   ");
     multiplayerRoster.textContent = roster || "Waiting for players…";
     const needed = (mode === "1v1" ? 2 : 4) - players.length;
+    if (hitbox.visible) {
+      const toDegrees = (radians) => Math.round((((radians * 180 / Math.PI) % 360) + 360) % 360);
+      multiplayerRoster.textContent = players.map((player) => {
+        const self = player.id === multiplayer?.playerId ? " (you)" : "";
+        const hullYaw = toDegrees(player.heading ?? 0);
+        const turretYaw = toDegrees(player.turretWorldYaw ?? ((player.heading ?? 0) + (player.turretYaw ?? 0)));
+        return `${player.team.toUpperCase()} · ${player.nickname}${self} H${hullYaw}° T${turretYaw}°`;
+      }).join("   |   ");
+    }
     multiplayerStatus.textContent = roomStatus === "started"
       ? `MATCH LIVE · ${multiplayer?.roomCode ?? ""}`
       : `ROOM ${multiplayer?.roomCode ?? "…"} · WAITING FOR ${needed} PLAYER${needed === 1 ? "" : "S"}`;
@@ -675,7 +698,12 @@ async function main() {
         }
         const shell = message.category === "MG" ? runtimeMachineGunShell : runtimeShells[message.category];
         if (shell) engineAudio.playShellImpact(shell);
-        hitReportText.textContent = `${hitPlayer.nickname}: ${message.result.result.toUpperCase().replaceAll("-", " ")}\n${(message.result.effects ?? []).join(", ") || "No module or HP damage"}`;
+        const hit = message.result;
+        const armorText = Number.isFinite(hit.armor) ? hit.armor : "bypassed";
+        const impactText = hit.zone
+          ? `${hit.zone}${hit.face ? ` ${hit.face}` : ""} armor ${armorText} · pen ${Number.isFinite(hit.pen) ? hit.pen : "—"}`
+          : "No armor plate hit";
+        hitReportText.textContent = `${hitPlayer.nickname}: ${hit.result.toUpperCase().replaceAll("-", " ")}\n${impactText}\n${(hit.effects ?? []).join(", ") || "No module or HP damage"}`;
         hitReportPanel.hidden = false; hitReportTimer = 5;
       }
       else if (message.type === "shot" && message.shooterId !== multiplayer.playerId) {
@@ -1034,7 +1062,7 @@ async function main() {
     // Drive (only while the engine is running)
     const networkCanControl = !multiplayer || multiplayer.started;
     const throttle = running && networkCanControl ? (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0) : 0;
-    const steer = running && networkCanControl ? (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0) : 0;
+    const steer = running && networkCanControl ? (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0) : 0;
     const terrain = 1; // YOUR TURN: the speed multiplier of the tile under the tank
     const speedLimit = throttle < 0 ? TIGER_TUNING.reverseTopSpeed : TIGER_TUNING.forwardTopSpeed;
     const targetSpeed = abilities.canDrive && (throttle >= 0 || abilities.canReverse)

@@ -10,6 +10,10 @@ const TICK_MS = 50;
 const MAP_DATA = JSON.parse(readFileSync(new URL("../client/public/missions/open-field.json", import.meta.url), "utf8").replace(/^\uFEFF/, ""));
 const MAP = { ...MAP_DATA, cols: MAP_DATA.grid[0].length, rows: MAP_DATA.grid.length };
 const TIGER = { forwardTopSpeed: 6, reverseTopSpeed: 2.2, forwardAcceleration: 2, reverseAcceleration: 1.2, coastingDeceleration: 1.2, hullTurnRate: 0.45 };
+const MULTIPLAYER_SPAWNS = {
+  red: { x: 22, z: 22 },
+  blue: { x: 106, z: 98 },
+};
 const rooms = new Map();
 const sockets = new Map();
 const TEAM_MAX = { "1v1": 1, "2v2": 2 };
@@ -69,14 +73,21 @@ function canJoinTeam(room, team) {
 }
 function makePlayer(socket, message, room, team) {
   const id = randomUUID();
-  const slot = room.players.size;
-  const base = team === "red" ? { x: 22, z: 22, heading: 0 } : { x: 106, z: 98, heading: Math.PI };
-  const offset = slot * 5;
+  const base = MULTIPLAYER_SPAWNS[team];
+  const opposingBase = MULTIPLAYER_SPAWNS[team === "red" ? "blue" : "red"];
+  const teamSlot = [...room.players.values()].filter((player) => player.team === team).length;
+  // Each team faces the opposing spawn. Facing both teams in the same world
+  // direction made one team's enemy appear to be driving away from it.
+  const heading = Math.atan2(opposingBase.x - base.x, opposingBase.z - base.z);
+  const side = team === "red" ? 1 : -1;
+  const laneOffset = side * teamSlot * 5;
+  const x = base.x + Math.cos(heading) * laneOffset;
+  const z = base.z - Math.sin(heading) * laneOffset;
   const combat = createCombatState();
   return {
     id, socket, room, nickname: safeName(message.nickname), team,
-    x: base.x + (team === "red" ? offset : -offset), z: base.z, heading: base.heading,
-    speed: 0, throttle: 0, steer: 0, turretWorldYaw: base.heading, gunPitch: 0,
+    x, z, heading,
+    speed: 0, throttle: 0, steer: 0, turretWorldYaw: heading, gunPitch: 0,
     lastMainShot: 0, lastMgShot: 0,
     ...combat, activeCrewRoles: [...CREW_ROLES],
     armor: { front: 10, side: 6, rear: 4, top: 2 }, turretArmor: { front: 8, side: 4, rear: 4, top: 2 }, openTop: false,
